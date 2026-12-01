@@ -1,0 +1,46 @@
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Secrets and environment configs
+.env
+*.key
+
+# SQLite database and storage
+data/
+*.db
+*.db-journal
+
+# SSH runtime files
+backend/data/ssh/known_hosts
+
+# Frontend build & dependencies
+node_modules/
+.next/
+out/
+.env.local
+
+# VMware ISOs, VM storage, and runtime logs (large binaries)
+isos/
+vms_storage/
+logs/
+*.iso
+*.vmdk
+*.vmem
+*.vmsd
+*.vmss
+*.vmxf
+*.lck
+*.log
+
+# OS artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store

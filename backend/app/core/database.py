@@ -1,0 +1,179 @@
+from pathlib import Path
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from app.core.config import settings
+from app.core.exceptions import MigrationError
+
+# Ensure sqlite directory exists if file-based
+if settings.DATABASE_URL.startswith("sqlite:///"):
+    db_file = settings.DATABASE_URL.replace("sqlite:///", "")
+    db_path = Path(db_file)
+    if not db_path.is_absolute():
+        # relative to backend root
+        db_path = Path.cwd() / db_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
+
+engine = create_engine(
+    settings.DATABASE_URL,
+    connect_args=connect_args,
+    echo=False,
+)
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+def get_db():
+    """Dependency that provides a database session and closes it when done."""
+    db: Session = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def migrate_db(target_engine=None):
+    """
+    Applies idempotent SQLite migrations.
+    1. Checks if the 'vms' table exists.
+    2. Inspects existing VMX paths for case-insensitive duplicates.
+    3. If duplicates exist, stops migration and raises MigrationError without modifying data.
+    4. If clean, creates the case-insensitive unique index 'uq_vms_vmx_path_nocase'.
+    """
+    eng = target_engine or engine
+    if str(eng.url).startswith("sqlite"):
+        with eng.connect() as conn:
+            # Check if 'vms' table exists
+            table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vms';")
+            ).scalar()
+            if not table_check:
+                return
+
+            # Check for existing case-insensitive duplicate paths
+            dup_query = text(
+                """
+                SELECT id, name, vmx_path
+                FROM vms
+                WHERE lower(vmx_path) IN (
+                    SELECT lower(vmx_path)
+                    FROM vms
+                    GROUP BY lower(vmx_path)
+                    HAVING count(*) > 1
+                )
+                ORDER BY lower(vmx_path), id;
+                """
+            )
+            duplicate_rows = conn.execute(dup_query).fetchall()
+            if duplicate_rows:
+                conflict_details = [
+                    {"id": r[0], "name": r[1], "vmx_path": r[2]} for r in duplicate_rows
+                ]
+                raise MigrationError(
+                    f"SQLite migration aborted: found {len(duplicate_rows)} case-insensitive duplicate VMX path(s) "
+                    f"in 'vms' table. Existing records were not modified. Conflicting records: {conflict_details}. "
+                    "Please resolve duplicates manually before applying case-insensitive uniqueness index.",
+                    details={"conflicts": conflict_details},
+                )
+
+            # Safe to apply case-insensitive unique index
+            conn.execute(
+                text("CREATE UNIQUE INDEX IF NOT EXISTS uq_vms_vmx_path_nocase ON vms(vmx_path COLLATE NOCASE);")
+            )
+
+            # Check if vm_credentials table exists, if so ensure unique index on vm_id
+            cred_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vm_credentials';")
+            ).scalar()
+            if cred_table_check:
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_vm_credentials_vm_id ON vm_credentials(vm_id);")
+                )
+
+            # Check if vm_installations table exists, if so ensure unique index on vm_id
+            # and add new columns (phase_detail, completed_at) if they don't exist
+            install_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vm_installations';")
+            ).scalar()
+            if install_table_check:
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_vm_installations_vm_id ON vm_installations(vm_id);")
+                )
+                # Idempotent: add phase_detail column if missing
+                try:
+                    conn.execute(text("ALTER TABLE vm_installations ADD COLUMN phase_detail TEXT;"))
+                except Exception:
+                    pass  # Column already exists
+                # Idempotent: add completed_at column if missing
+                try:
+                    conn.execute(text("ALTER TABLE vm_installations ADD COLUMN completed_at DATETIME;"))
+                except Exception:
+                    pass  # Column already exists
+
+            # Check if users table exists, ensure case-insensitive unique index on username
+            users_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='users';")
+            ).scalar()
+            if users_table_check:
+                # Check for existing case-insensitive duplicate usernames before applying index
+                dup_users_query = text(
+                    """
+                    SELECT id, username
+                    FROM users
+                    WHERE lower(username) IN (
+                        SELECT lower(username)
+                        FROM users
+                        GROUP BY lower(username)
+                        HAVING count(*) > 1
+                    )
+                    ORDER BY lower(username), id;
+                    """
+                )
+                duplicate_users = conn.execute(dup_users_query).fetchall()
+                if duplicate_users:
+                    conflict_details = [{"id": r[0], "username": r[1]} for r in duplicate_users]
+                    raise MigrationError(
+                        f"SQLite migration aborted: found {len(duplicate_users)} case-insensitive duplicate username(s) "
+                        f"in 'users' table. Existing records were not modified. Conflicting records: {conflict_details}. "
+                        "Please resolve duplicate usernames manually before applying case-insensitive index.",
+                        details={"conflicts": conflict_details},
+                    )
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username_nocase ON users(username COLLATE NOCASE);")
+                )
+
+            # Check if user_sessions table exists, ensure indexes for token_id, user_id, expires_at
+            sessions_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='user_sessions';")
+            ).scalar()
+            if sessions_table_check:
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_user_sessions_token_id ON user_sessions(token_id);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_user_sessions_user_id ON user_sessions(user_id);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_user_sessions_expires_at ON user_sessions(expires_at);")
+                )
+
+            # Check if login_attempts table exists, ensure unique index on key
+            attempts_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='login_attempts';")
+            ).scalar()
+            if attempts_table_check:
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_login_attempts_key ON login_attempts(key);")
+                )
+
+            conn.commit()
+
+
+
+def init_db(target_engine=None):
+    """Create all tables and apply idempotent migrations."""
+    eng = target_engine or engine
+    Base.metadata.create_all(bind=eng)
+    migrate_db(target_engine=eng)
