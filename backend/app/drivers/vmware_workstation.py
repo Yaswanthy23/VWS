@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import re
 import subprocess
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -372,3 +373,109 @@ class VMwareWorkstationDriver(BaseHypervisorDriver):
             )
 
         logger.info("Successfully expanded virtual disk %s to %d GB", canonical_path, new_size_gb)
+
+    async def clone_disk_independent(
+        self,
+        source_vmdk: Path,
+        dest_vmdk: Path,
+        timeout: Optional[int] = None,
+    ) -> dict:
+        """
+        Creates an independent writable monolithicSparse (-t 0) VMDK from a source image
+        using: vmware-vdiskmanager.exe -r <source.vmdk> -t 0 <destination.vmdk>
+        Verifies the generated VMDK descriptor has parentCID=ffffffff (no parent dependency)
+        and preserves the source VMDK untouched.
+        """
+        src_obj = Path(source_vmdk)
+        dst_obj = Path(dest_vmdk)
+
+        for label, p in (("Source", src_obj), ("Destination", dst_obj)):
+            raw = str(p)
+            if not raw or "\x00" in raw or "\r" in raw or "\n" in raw or ".." in p.parts:
+                raise ValueError(f"{label} VMDK path contains forbidden characters or traversal: {p}")
+            if p.suffix.lower() != ".vmdk":
+                raise ValueError(f"{label} path must have a '.vmdk' extension: {p}")
+
+        canonical_src = src_obj.resolve()
+        if not canonical_src.exists() or not canonical_src.is_file():
+            raise FileNotFoundError(f"Source image VMDK not found: {canonical_src}")
+
+        canonical_dst = dst_obj.resolve()
+        if canonical_dst.exists():
+            raise FileExistsError(f"Destination VMDK already exists and will not be overwritten: {canonical_dst}")
+        if canonical_dst == canonical_src:
+            raise ValueError("Destination VMDK path cannot be the same as source VMDK path.")
+
+        canonical_dst.parent.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            str(self.vdiskmanager_path),
+            "-r", str(canonical_src),
+            "-t", "0",
+            str(canonical_dst),
+        ]
+        logger.debug("Executing vdiskmanager independent clone: %s", " ".join(cmd))
+        exec_timeout = float(timeout or settings.IMAGE_CLONE_TIMEOUT_SECONDS)
+
+        try:
+            returncode, stdout, stderr = await self._run_subprocess(
+                cmd=cmd,
+                timeout=exec_timeout,
+                tool_name="vmware-vdiskmanager",
+            )
+        except Exception:
+            if canonical_dst.exists():
+                canonical_dst.unlink(missing_ok=True)
+            raise
+
+        combined_output = f"{stdout}\n{stderr}".strip()
+        if returncode != 0:
+            if canonical_dst.exists():
+                canonical_dst.unlink(missing_ok=True)
+            raise HypervisorExecutionError(
+                f"Failed to create independent VMDK (code {returncode}): {combined_output}"
+            )
+
+        if not canonical_dst.exists() or canonical_dst.stat().st_size == 0:
+            if canonical_dst.exists():
+                canonical_dst.unlink(missing_ok=True)
+            raise HypervisorExecutionError(
+                f"vmware-vdiskmanager exited 0 but destination VMDK is missing or empty: {canonical_dst}"
+            )
+
+        # Verify VMDK descriptor independence (parentCID=ffffffff & monolithicSparse)
+        try:
+            with canonical_dst.open("rb") as f:
+                header = f.read(8192).decode("latin-1", errors="ignore")
+        except OSError as exc:
+            canonical_dst.unlink(missing_ok=True)
+            raise HypervisorExecutionError(f"Unable to inspect generated VMDK descriptor: {exc}") from exc
+
+        parent_match = re.search(r"^\s*parentCID\s*=\s*([0-9a-fA-F]+)", header, re.MULTILINE)
+        create_match = re.search(r'^\s*createType\s*=\s*"([^"]+)"', header, re.MULTILINE)
+        rw_match = re.search(r"^\s*RW\s+(\d+)\s+SPARSE\b", header, re.MULTILINE)
+
+        if not parent_match or parent_match.group(1).lower() != "ffffffff":
+            canonical_dst.unlink(missing_ok=True)
+            raise HypervisorExecutionError(
+                "Generated VMDK is not independent (missing parentCID=ffffffff)."
+            )
+        if not create_match or create_match.group(1) != "monolithicSparse":
+            canonical_dst.unlink(missing_ok=True)
+            raise HypervisorExecutionError(
+                f"Unexpected generated VMDK createType: {create_match.group(1) if create_match else 'unknown'}"
+            )
+        if not rw_match:
+            canonical_dst.unlink(missing_ok=True)
+            raise HypervisorExecutionError("Generated VMDK descriptor missing 'RW <sectors> SPARSE' extent.")
+
+        virtual_size_gb = max(1, round((int(rw_match.group(1)) * 512) / (1024 ** 3)))
+        physical_size_bytes = canonical_dst.stat().st_size
+
+        return {
+            "dest_path": str(canonical_dst),
+            "disk_format": "monolithicSparse",
+            "virtual_size_gb": virtual_size_gb,
+            "physical_size_bytes": physical_size_bytes,
+            "independent": True,
+        }

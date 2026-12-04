@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, Any, List, Optional
 from app.models.domain import VMStatus, PowerMode
 
 
@@ -81,5 +81,18 @@ class BaseHypervisorDriver(ABC):
         timeout: Optional[int] = None,
     ) -> None:
         """Expands an existing virtual hard disk (.vmdk) to new_size_gb."""
+        pass
+
+    @abstractmethod
+    async def clone_disk_independent(
+        self,
+        source_vmdk: Path,
+        dest_vmdk: Path,
+        timeout: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Creates an independent writable monolithicSparse (-t 0) VMDK
+        from a source base VMDK without modifying the source image.
+        """
         pass
 

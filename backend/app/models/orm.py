@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Text, DateTime, Float, ForeignKey, Boolean
+from sqlalchemy import Column, Integer, String, Text, DateTime, Float, ForeignKey, Boolean, UniqueConstraint
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 
@@ -19,11 +19,67 @@ class VMRecord(Base):
     cpus = Column(Integer, default=1)
     memory_mb = Column(Integer, default=1024)
     guest_os = Column(String(100), default="other")
+    source_image_id = Column(Integer, ForeignKey("machine_images.id", ondelete="RESTRICT"), nullable=True, index=True)
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     credential = relationship("VMCredentialRecord", back_populates="vm", uselist=False, cascade="all, delete-orphan")
     installation = relationship("VMInstallationRecord", back_populates="vm", uselist=False, cascade="all, delete-orphan")
+    source_image = relationship("MachineImageRecord", back_populates="dependent_vms")
+
+
+class MachineImageRecord(Base):
+    __tablename__ = "machine_images"
+    __table_args__ = (
+        UniqueConstraint("name", "image_version", name="uq_machine_images_name_version"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), nullable=False, index=True)
+    description = Column(Text, nullable=True)
+    os_type = Column(String(64), nullable=False, default="ubuntu-64")
+    os_version = Column(String(64), nullable=False, default="24.04")
+    image_version = Column(String(32), nullable=False, default="1.0.0")
+    disk_path = Column(String(1024, collation="NOCASE"), unique=True, nullable=False, index=True)
+    disk_format = Column(String(32), nullable=False, default="monolithicSparse")
+    disk_controller = Column(String(32), nullable=False, default="lsilogic")
+    firmware_type = Column(String(16), nullable=False, default="bios")
+    virtual_disk_size = Column(Integer, nullable=False)
+    physical_disk_size = Column(Integer, nullable=False, default=0)
+    checksum_sha256 = Column(String(64), nullable=True)
+    status = Column(String(32), nullable=False, default="CREATING", index=True)
+    validation_status = Column(String(32), nullable=False, default="PENDING")
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    dependent_vms = relationship("VMRecord", back_populates="source_image")
+
+
+class MachineImageBuildRecord(Base):
+    __tablename__ = "machine_image_builds"
+
+    id = Column(Integer, primary_key=True, index=True)
+    image_id = Column(Integer, ForeignKey("machine_images.id", ondelete="SET NULL"), nullable=True, index=True)
+    image_name = Column(String(100), nullable=False)
+    image_version = Column(String(32), nullable=False)
+    description = Column(Text, nullable=True)
+    source_iso_path = Column(String(1024), nullable=False)
+    status = Column(String(32), nullable=False, default="BUILD_PENDING", index=True)
+    phase_detail = Column(Text, nullable=True)
+    error_message = Column(Text, nullable=True)
+    builder_vm_id = Column(Integer, nullable=True)
+    builder_vmx_path = Column(String(1024), nullable=True)
+    validation_vm_id = Column(Integer, nullable=True)
+    validation_vmx_path = Column(String(1024), nullable=True)
+    capture_duration_seconds = Column(Float, nullable=True)
+    checksum_sha256 = Column(String(64), nullable=True)
+    virtual_disk_size = Column(Integer, nullable=True)
+    physical_disk_size = Column(Integer, nullable=True)
+    installed_packages = Column(Text, nullable=True)
+    created_by_user_id = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+    completed_at = Column(DateTime, nullable=True)
 
 
 class VMInstallationRecord(Base):

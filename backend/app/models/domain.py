@@ -313,3 +313,128 @@ class ProvisionVMResponse(BaseModel):
     installation: Optional[VMInstallationSummary] = None
 
 
+# ---------------------------------------------------------------------------
+# P6.2: Machine Image Foundation Domain Models
+# ---------------------------------------------------------------------------
+
+class ImageStatus(str, Enum):
+    CREATING = "CREATING"
+    VALIDATING = "VALIDATING"
+    AVAILABLE = "AVAILABLE"
+    FAILED = "FAILED"
+    DELETING = "DELETING"
+
+
+class ImageValidationStatus(str, Enum):
+    PENDING = "PENDING"
+    PASSED = "PASSED"
+    FAILED = "FAILED"
+
+
+class MachineImageCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100, description="Machine image logical name")
+    description: Optional[str] = Field(None, max_length=500, description="Optional image description")
+    os_type: str = Field(default="ubuntu-64", min_length=1, max_length=64, description="VMware guestOS identifier")
+    os_version: str = Field(default="24.04", min_length=1, max_length=64, description="OS version string")
+    image_version: str = Field(default="1.0.0", min_length=1, max_length=32, description="Semantic image version")
+    disk_format: str = Field(default="monolithicSparse", min_length=1, max_length=32)
+    disk_controller: str = Field(default="lsilogic", min_length=1, max_length=32)
+    firmware_type: str = Field(default="bios", min_length=1, max_length=16)
+    virtual_disk_size: int = Field(..., ge=1, le=2048, description="Virtual disk capacity in GB")
+    physical_disk_size: int = Field(default=0, ge=0, description="Physical disk size in bytes")
+    checksum_sha256: Optional[str] = Field(None, max_length=64, description="Optional SHA-256 checksum of VMDK")
+
+
+class MachineImageStateUpdateRequest(BaseModel):
+    status: ImageStatus = Field(..., description="Target image lifecycle state")
+    validation_status: Optional[ImageValidationStatus] = Field(
+        default=None,
+        description="Optional validation status update",
+    )
+    physical_disk_size: Optional[int] = Field(default=None, ge=0)
+    checksum_sha256: Optional[str] = Field(default=None, max_length=64)
+
+
+class MachineImageResponse(BaseModel):
+    id: int
+    name: str
+    description: Optional[str] = None
+    os_type: str
+    os_version: str
+    image_version: str
+    disk_path: Optional[str] = None
+    disk_format: str
+    disk_controller: str
+    firmware_type: str
+    virtual_disk_size: int
+    physical_disk_size: int
+    checksum_sha256: Optional[str] = None
+    status: ImageStatus
+    validation_status: ImageValidationStatus
+    dependent_vm_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class MachineImageListResponse(BaseModel):
+    total: int
+    images: List[MachineImageResponse]
+
+
+# ---------------------------------------------------------------------------
+# P6.3: Machine Image Builder & Capture Domain Models
+# ---------------------------------------------------------------------------
+
+class ImageBuildStatus(str, Enum):
+    BUILD_PENDING = "BUILD_PENDING"
+    BUILDING_VM = "BUILDING_VM"
+    INSTALLING_OS = "INSTALLING_OS"
+    PREPARING_GUEST = "PREPARING_GUEST"
+    CAPTURING_DISK = "CAPTURING_DISK"
+    VALIDATING_IMAGE = "VALIDATING_IMAGE"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class MachineImageBuildRequest(BaseModel):
+    name: str = Field(default="ubuntu-24.04-minimal", min_length=1, max_length=100)
+    image_version: str = Field(default="1.0.0", min_length=1, max_length=32)
+    description: Optional[str] = Field(default="Minimal Ubuntu 24.04 LTS Server base image", max_length=500)
+    iso_path: str = Field(..., min_length=1, description="Approved Ubuntu 24.04 ISO path")
+    storage_directory: Optional[str] = Field(default=None, description="Optional approved VM storage directory for temporary builder VM")
+    disk_gb: int = Field(default=20, ge=10, le=2048, description="Virtual disk capacity in GB for base image")
+    cpus: int = Field(default=2, ge=1, le=16, description="Temporary builder VM vCPU count")
+    memory_mb: int = Field(default=2048, ge=2048, le=16384, description="Temporary builder VM memory in MB")
+    network_mode: NetworkMode = Field(default=NetworkMode.NAT, description="Network mode for builder & validation VMs")
+
+
+class MachineImageBuildResponse(BaseModel):
+    id: int
+    image_id: Optional[int] = None
+    image_name: str
+    image_version: str
+    description: Optional[str] = None
+    source_iso_path: Optional[str] = None
+    status: ImageBuildStatus
+    phase_detail: Optional[str] = None
+    error_message: Optional[str] = None
+    capture_duration_seconds: Optional[float] = None
+    checksum_sha256: Optional[str] = None
+    virtual_disk_size: Optional[int] = None
+    physical_disk_size: Optional[int] = None
+    installed_packages: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class MachineImageBuildListResponse(BaseModel):
+    total: int
+    builds: List[MachineImageBuildResponse]
+
+

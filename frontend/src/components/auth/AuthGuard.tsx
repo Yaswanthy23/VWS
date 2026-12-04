@@ -13,6 +13,7 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   const router = useRouter();
 
   const isLoginPage = pathname === "/login";
+  const isStandaloneTerminal = /^\/vms\/[^/]+\/terminal\/?$/.test(pathname);
 
   useEffect(() => {
     if (isBootstrapping) return;
@@ -66,6 +67,10 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
         </div>
       </div>
     );
+  }
+
+  if (isStandaloneTerminal) {
+    return <main className="min-h-screen bg-slate-950">{children}</main>;
   }
 
   // Authenticated dashboard layout

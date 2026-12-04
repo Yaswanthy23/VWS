@@ -16,6 +16,7 @@ from app.services.discovery_service import DiscoveryService
 from app.services.credential_service import CredentialService
 from app.services.terminal_service import TerminalService
 from app.services.provisioning_service import VMProvisioningService
+from app.services.image_service import ImageService
 
 # Driver singleton instance for the app
 _driver_instance: BaseHypervisorDriver | None = None
@@ -172,6 +173,13 @@ def get_terminal_service(
     driver: BaseHypervisorDriver = Depends(get_hypervisor_driver),
 ) -> TerminalService:
     return TerminalService(db=db, ssh_provider=ssh_provider, driver=driver)
+
+
+def get_image_service(
+    db: Session = Depends(get_db),
+    driver: BaseHypervisorDriver = Depends(get_hypervisor_driver),
+) -> ImageService:
+    return ImageService(db=db, driver=driver)
 
 
 def get_client_ip(request: Request) -> str:

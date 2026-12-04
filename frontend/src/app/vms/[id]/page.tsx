@@ -6,6 +6,7 @@ import { useParams, useRouter } from "next/navigation";
 import {
   ArrowLeft,
   AlertCircle,
+  ExternalLink,
   RefreshCw,
   Server,
   Key,
@@ -19,6 +20,7 @@ import { InstallationProgressPanel } from "@/components/vms/InstallationProgress
 import { SSHCredentialCard } from "@/components/ssh/SSHCredentialCard";
 import { TerminalContainer } from "@/components/terminal/TerminalContainer";
 import { apiClient, ApiError } from "@/lib/api/client";
+import { openTerminalWindow } from "@/lib/terminalClipboard";
 import type { VMResponse } from "@/types/api";
 
 type TabKey = "overview" | "ssh" | "terminal";
@@ -171,7 +173,13 @@ export default function VMDetailPage() {
               </button>
 
               <button
-                onClick={() => setActiveTab("terminal")}
+                onClick={() => {
+                  const win = openTerminalWindow(vm.id);
+                  if (!win) {
+                    setActiveTab("terminal");
+                  }
+                }}
+                title="Open Browser Terminal in a new browser tab (click again to open multiple terminals)"
                 className={`flex items-center space-x-2 py-3 px-3 border-b-2 text-xs font-medium transition-colors ${
                   activeTab === "terminal"
                     ? "border-blue-600 text-blue-600 font-semibold"
@@ -180,6 +188,7 @@ export default function VMDetailPage() {
               >
                 <Terminal className="w-4 h-4" />
                 <span>Browser Terminal</span>
+                <ExternalLink className="w-3 h-3 opacity-70" />
               </button>
             </nav>
           </div>

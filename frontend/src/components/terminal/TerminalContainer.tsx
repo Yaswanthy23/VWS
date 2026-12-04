@@ -6,6 +6,7 @@ import { RefreshCw } from "lucide-react";
 import { VMResponse, VMStatus } from "@/types/api";
 import { apiClient, ApiError } from "@/lib/api/client";
 import { useAuth } from "@/lib/AuthContext";
+import { openTerminalWindow } from "@/lib/terminalClipboard";
 import {
   TerminalStatusBanner,
   TerminalConnectionState,
@@ -31,6 +32,7 @@ export interface TerminalContainerProps {
   vmId: number;
   vmName: string;
   vmStatus: VMStatus;
+  isStandaloneWindow?: boolean;
   onNavigateToSsh?: () => void;
   onStatusChange?: (updatedVM: VMResponse) => void;
 }
@@ -39,6 +41,7 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
   vmId,
   vmName,
   vmStatus,
+  isStandaloneWindow = false,
   onNavigateToSsh,
   onStatusChange,
 }) => {
@@ -54,6 +57,8 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [startingVm, setStartingVm] = useState<boolean>(false);
   const [trustingKey, setTrustingKey] = useState<boolean>(false);
+  const [showPasteBox, setShowPasteBox] = useState<boolean>(false);
+  const pasteBoxRef = useRef<HTMLInputElement | null>(null);
   const [dimensions, setDimensions] = useState<{ cols: number; rows: number }>({
     cols: 80,
     rows: 24,
@@ -445,6 +450,30 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
     xtermRef.current?.clear();
   }, []);
 
+  // Paste clipboard text into terminal
+  const handlePaste = useCallback(async () => {
+    const pasted = await xtermRef.current?.paste();
+    if (!pasted) {
+      setShowPasteBox(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showPasteBox) {
+      pasteBoxRef.current?.focus();
+    }
+  }, [showPasteBox]);
+
+  // Open an additional concurrent terminal in a new browser tab
+  const handleOpenNewWindow = useCallback(() => {
+    const win = openTerminalWindow(vmId);
+    if (!win) {
+      setSessionNotice(
+        "Popup blocked by browser. Please allow popups for this site to open multiple terminal tabs."
+      );
+    }
+  }, [vmId]);
+
   // Toggle fullscreen mode
   const handleToggleFullscreen = useCallback(() => {
     setIsFullscreen((prev) => !prev);
@@ -455,11 +484,13 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
 
   return (
     <div
-      className={`space-y-4 ${
-        isFullscreen
-          ? "fixed inset-0 z-50 bg-slate-900 p-4 flex flex-col justify-between"
-          : ""
-      }`}
+      className={
+        isStandaloneWindow
+          ? "flex-1 min-h-0 flex flex-col"
+          : isFullscreen
+          ? "fixed inset-0 z-50 bg-slate-900 p-4 flex flex-col justify-between space-y-4"
+          : "space-y-4"
+      }
     >
       {/* Informative Status & Preconditions Banner */}
       <TerminalStatusBanner
@@ -479,7 +510,13 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
       />
 
       {/* Terminal Viewport Container */}
-      <div className="bg-slate-900 border border-slate-700/80 rounded-lg shadow-md overflow-hidden flex flex-col flex-1">
+      <div
+        className={`bg-slate-900 overflow-hidden flex flex-col flex-1 min-h-0 ${
+          isStandaloneWindow
+            ? ""
+            : "border border-slate-700/80 rounded-lg shadow-md"
+        }`}
+      >
         {/* Toolbar Header */}
         <TerminalToolbar
           vmName={vmName}
@@ -487,13 +524,57 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
           vmStatus={vmStatus}
           hasCredentials={hasCredentials}
           isFullscreen={isFullscreen}
+          isStandaloneWindow={isStandaloneWindow}
           terminalDimensions={dimensions}
           lastPongTime={lastPongTime}
           onConnect={handleConnect}
           onDisconnect={handleDisconnect}
           onClear={handleClear}
+          onPaste={handlePaste}
+          onOpenNewWindow={handleOpenNewWindow}
           onToggleFullscreen={handleToggleFullscreen}
         />
+
+        {showPasteBox && (
+          <div className="bg-slate-800 border-b border-slate-700 px-3 py-2 flex items-center gap-2 text-xs text-slate-200">
+            <span className="text-slate-300 shrink-0">
+              HTTP paste helper:
+            </span>
+            <input
+              ref={pasteBoxRef}
+              type="text"
+              readOnly
+              value=""
+              placeholder="Press Ctrl+V (or Right-click -> Paste) here to paste into terminal..."
+              onPaste={(e) => {
+                e.preventDefault();
+                const text = e.clipboardData.getData("text/plain");
+                if (text) {
+                  void xtermRef.current?.paste(text);
+                }
+                setShowPasteBox(false);
+                xtermRef.current?.focus();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setShowPasteBox(false);
+                  xtermRef.current?.focus();
+                }
+              }}
+              className="flex-1 bg-slate-950 border border-slate-600 rounded px-2.5 py-1 text-xs text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-sky-400"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setShowPasteBox(false);
+                xtermRef.current?.focus();
+              }}
+              className="px-2 py-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
 
         {/* xterm.js Canvas Area */}
         <div className="relative flex-1 min-h-[380px] bg-slate-950 p-3">
@@ -501,6 +582,7 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
             ref={xtermRef}
             onInput={handleData}
             onResize={handleResize}
+            onPasteUnavailable={() => setShowPasteBox(true)}
             className="w-full h-full min-h-[360px]"
           />
         </div>

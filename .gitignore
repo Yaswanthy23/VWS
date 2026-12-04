@@ -30,6 +30,7 @@ out/
 # VMware ISOs, VM storage, and runtime logs (large binaries)
 isos/
 vms_storage/
+images_storage/
 logs/
 *.iso
 *.vmdk

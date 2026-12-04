@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { ApiClient } from "@/lib/api/client";
 import { InMemoryAuthProvider, setAuthProvider } from "@/lib/auth";
+import { classifyTerminalKeyShortcut, openTerminalWindow } from "@/lib/terminalClipboard";
 import type { TerminalTicketResponse, VMStatus } from "@/types/api";
 
 type MockFetchCall = { url: string; options?: RequestInit };
@@ -606,5 +607,79 @@ describe("Browser-Based Terminal & WebSocket Protocol (Milestone F4-B)", () => {
     assert.equal(res.host, "192.168.1.111");
     assert.equal(mockFetch.calls.length, 1);
     assert.equal(mockFetch.calls[0].url, "http://127.0.0.1:8000/api/v1/vms/42/ssh/trust-host-key");
+  });
+});
+
+describe("Terminal Clipboard Shortcuts & Multi-Window Launch", () => {
+  it("maps Ctrl+C to copy when text is selected and passthrough (SIGINT) when nothing is selected", () => {
+    const ctrlC = {
+      key: "c",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+    };
+    assert.equal(classifyTerminalKeyShortcut(ctrlC, true), "copy");
+    assert.equal(classifyTerminalKeyShortcut(ctrlC, false), "passthrough");
+  });
+
+  it("maps Ctrl+Shift+C to copy regardless of selection state", () => {
+    const ctrlShiftC = {
+      key: "C",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: true,
+      altKey: false,
+    };
+    assert.equal(classifyTerminalKeyShortcut(ctrlShiftC, false), "copy");
+    assert.equal(classifyTerminalKeyShortcut(ctrlShiftC, true), "copy");
+  });
+
+  it("maps Ctrl+P to paste, Ctrl+V to native-paste, and ignores Alt-modified combinations", () => {
+    const ctrlP = {
+      key: "p",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+    };
+    assert.equal(classifyTerminalKeyShortcut(ctrlP, false), "paste");
+    assert.equal(classifyTerminalKeyShortcut(ctrlP, true), "paste");
+
+    const ctrlV = { ...ctrlP, key: "v" };
+    assert.equal(classifyTerminalKeyShortcut(ctrlV, false), "native-paste");
+
+    const altCtrlP = { ...ctrlP, altKey: true };
+    assert.equal(classifyTerminalKeyShortcut(altCtrlP, false), "passthrough");
+  });
+
+  it("opens multiple independent terminal tabs with _blank target and no popup features", () => {
+    const calls: Array<{ url: string; target?: string; features?: string }> = [];
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window: unknown }).window = {
+      open: (url: string, target?: string, features?: string) => {
+        calls.push({ url, target, features });
+        return { closed: false } as Window;
+      },
+    };
+
+    try {
+      const win1 = openTerminalWindow(7);
+      const win2 = openTerminalWindow(7);
+      assert.ok(win1);
+      assert.ok(win2);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0].url, "/vms/7/terminal");
+      assert.equal(calls[1].url, "/vms/7/terminal");
+      assert.equal(calls[0].target, "_blank");
+      assert.equal(calls[1].target, "_blank");
+      assert.equal(calls[0].features, undefined);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = originalWindow;
+      }
+    }
   });
 });

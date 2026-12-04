@@ -68,21 +68,23 @@ class TerminalRegistry:
             self._cleanup_expired_tickets_unlocked()
             self._cleanup_dead_sessions_unlocked()
 
-            # 1. Enforce per-VM concurrency limit
-            active_vm_sessions = sum(1 for s in self._sessions.values() if s.vm_id == vm_id)
-            if active_vm_sessions >= settings.TERMINAL_MAX_SESSIONS_PER_VM:
-                raise ConflictError(
-                    f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_VM}) "
-                    f"reached for VM ID {vm_id}."
-                )
+            # 1. Enforce per-VM concurrency limit (0 or negative = unlimited)
+            if settings.TERMINAL_MAX_SESSIONS_PER_VM > 0:
+                active_vm_sessions = sum(1 for s in self._sessions.values() if s.vm_id == vm_id)
+                if active_vm_sessions >= settings.TERMINAL_MAX_SESSIONS_PER_VM:
+                    raise ConflictError(
+                        f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_VM}) "
+                        f"reached for VM ID {vm_id}."
+                    )
 
-            # 2. Enforce per-User concurrency limit
-            active_user_sessions = sum(1 for s in self._sessions.values() if s.user_id == user_id)
-            if active_user_sessions >= settings.TERMINAL_MAX_SESSIONS_PER_USER:
-                raise ConflictError(
-                    f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_USER}) "
-                    f"reached for user '{user_id}'."
-                )
+            # 2. Enforce per-User concurrency limit (0 or negative = unlimited)
+            if settings.TERMINAL_MAX_SESSIONS_PER_USER > 0:
+                active_user_sessions = sum(1 for s in self._sessions.values() if s.user_id == user_id)
+                if active_user_sessions >= settings.TERMINAL_MAX_SESSIONS_PER_USER:
+                    raise ConflictError(
+                        f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_USER}) "
+                        f"reached for user '{user_id}'."
+                    )
 
             now = time.time()
             ticket_str = secrets.token_urlsafe(32)
@@ -135,19 +137,21 @@ class TerminalRegistry:
         """Registers an active terminal session, re-verifying concurrency limits."""
         async with self._lock:
             self._cleanup_dead_sessions_unlocked()
-            active_vm = sum(1 for s in self._sessions.values() if s.vm_id == vm_id)
-            if active_vm >= settings.TERMINAL_MAX_SESSIONS_PER_VM:
-                raise ConflictError(
-                    f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_VM}) "
-                    f"reached for VM ID {vm_id}."
-                )
+            if settings.TERMINAL_MAX_SESSIONS_PER_VM > 0:
+                active_vm = sum(1 for s in self._sessions.values() if s.vm_id == vm_id)
+                if active_vm >= settings.TERMINAL_MAX_SESSIONS_PER_VM:
+                    raise ConflictError(
+                        f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_VM}) "
+                        f"reached for VM ID {vm_id}."
+                    )
 
-            active_user = sum(1 for s in self._sessions.values() if s.user_id == user_id)
-            if active_user >= settings.TERMINAL_MAX_SESSIONS_PER_USER:
-                raise ConflictError(
-                    f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_USER}) "
-                    f"reached for user '{user_id}'."
-                )
+            if settings.TERMINAL_MAX_SESSIONS_PER_USER > 0:
+                active_user = sum(1 for s in self._sessions.values() if s.user_id == user_id)
+                if active_user >= settings.TERMINAL_MAX_SESSIONS_PER_USER:
+                    raise ConflictError(
+                        f"Maximum concurrent terminal sessions ({settings.TERMINAL_MAX_SESSIONS_PER_USER}) "
+                        f"reached for user '{user_id}'."
+                    )
 
             now = time.time()
             session = ActiveTerminalSession(

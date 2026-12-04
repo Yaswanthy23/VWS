@@ -9,9 +9,15 @@ import React, {
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import {
+  classifyTerminalKeyShortcut,
+  copyTextToClipboard,
+  readTextFromClipboard,
+} from "@/lib/terminalClipboard";
 
 export interface XTermHandle {
   write: (data: Uint8Array | string) => void;
+  paste: (text?: string) => Promise<boolean>;
   clear: () => void;
   focus: () => void;
   fit: () => void;
@@ -21,14 +27,17 @@ export interface XTermHandle {
 export interface XTermInstanceProps {
   onInput: (data: string) => void;
   onResize: (cols: number, rows: number) => void;
+  onPasteUnavailable?: () => void;
   className?: string;
 }
 
 export const XTermInstance = forwardRef<XTermHandle, XTermInstanceProps>(
-  ({ onInput, onResize, className }, ref) => {
+  ({ onInput, onResize, onPasteUnavailable, className }, ref) => {
     const containerRef = useRef<HTMLDivElement>(null);
     const termRef = useRef<Terminal | null>(null);
     const fitAddonRef = useRef<FitAddon | null>(null);
+    const onPasteUnavailableRef = useRef(onPasteUnavailable);
+    onPasteUnavailableRef.current = onPasteUnavailable;
 
     useImperativeHandle(
       ref,
@@ -37,6 +46,15 @@ export const XTermInstance = forwardRef<XTermHandle, XTermInstanceProps>(
           if (termRef.current) {
             termRef.current.write(data);
           }
+        },
+        paste: async (text?: string) => {
+          const payload = text ?? (await readTextFromClipboard());
+          if (!payload || !termRef.current) {
+            return false;
+          }
+          termRef.current.paste(payload);
+          termRef.current.focus();
+          return true;
         },
         clear: () => {
           if (termRef.current) {
@@ -108,6 +126,40 @@ export const XTermInstance = forwardRef<XTermHandle, XTermInstanceProps>(
       term.open(containerRef.current);
       termRef.current = term;
       fitAddonRef.current = fitAddon;
+
+      term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+        const action = classifyTerminalKeyShortcut(event, term.hasSelection());
+        if (action === "copy") {
+          if (event.type === "keydown") {
+            const selected = term.getSelection();
+            if (selected) {
+              void copyTextToClipboard(selected);
+            }
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          return false;
+        }
+        if (action === "paste") {
+          if (event.type === "keydown") {
+            event.preventDefault();
+            event.stopPropagation();
+            void readTextFromClipboard().then((text) => {
+              if (text === null) {
+                onPasteUnavailableRef.current?.();
+              } else if (text && termRef.current) {
+                termRef.current.paste(text);
+              }
+            });
+          }
+          return false;
+        }
+        if (action === "native-paste") {
+          // Return false without preventDefault so the browser fires a native paste event
+          return false;
+        }
+        return true;
+      });
 
       // Initial fit after DOM attachment
       requestAnimationFrame(() => {

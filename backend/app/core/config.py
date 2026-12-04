@@ -34,10 +34,15 @@ class Settings(BaseSettings):
         _PROJECT_ROOT / "isos",
         _PROJECT_ROOT / "vms_storage",
     ]
+    IMAGE_STORAGE_DIR: Path = _PROJECT_ROOT / "images_storage"
+    ALLOWED_IMAGE_DIRECTORIES: List[Path] = [
+        _PROJECT_ROOT / "images_storage",
+    ]
 
     # Operation-specific timeouts in seconds
     COMMAND_TIMEOUT_SECONDS: int = 30
     DISK_CREATE_TIMEOUT_SECONDS: int = 120
+    IMAGE_CLONE_TIMEOUT_SECONDS: int = 300
     START_TIMEOUT_SECONDS: int = 30
     GRACEFUL_STOP_TIMEOUT_SECONDS: int = 60
     HARD_STOP_TIMEOUT_SECONDS: int = 15
@@ -61,8 +66,8 @@ class Settings(BaseSettings):
     SSH_CONNECT_TIMEOUT_SECONDS: int = 10
     TERMINAL_TICKET_TTL_SECONDS: int = 60
     TERMINAL_IDLE_TIMEOUT_SECONDS: int = 900
-    TERMINAL_MAX_SESSIONS_PER_VM: int = 5
-    TERMINAL_MAX_SESSIONS_PER_USER: int = 3
+    TERMINAL_MAX_SESSIONS_PER_VM: int = 0
+    TERMINAL_MAX_SESSIONS_PER_USER: int = 0
     AUTH_ENABLED: bool = True
     ALLOWED_ORIGINS: List[str] = [
         "http://localhost:3000",
@@ -102,7 +107,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("ALLOWED_VM_DIRECTORIES", "VM_SEARCH_PATHS", "ALLOWED_ISO_DIRECTORIES", mode="before")
+    @field_validator("ALLOWED_VM_DIRECTORIES", "VM_SEARCH_PATHS", "ALLOWED_ISO_DIRECTORIES", "ALLOWED_IMAGE_DIRECTORIES", mode="before")
     @classmethod
     def parse_allowed_directories(cls, v: Union[str, List[Union[str, Path]]]) -> List[Path]:
         if isinstance(v, str):

@@ -16,6 +16,7 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
     "operator": {
         "vm:read",
         "vm:control",
+        "image:read",
         "audit:read",
         "ssh:credentials:read",
         "ssh:credentials:write",
@@ -24,6 +25,7 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
     },
     "viewer": {
         "vm:read",
+        "image:read",
         "audit:read",
     },
 }

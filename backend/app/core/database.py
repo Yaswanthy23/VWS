@@ -1,8 +1,18 @@
 from pathlib import Path
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from app.core.config import settings
 from app.core.exceptions import MigrationError
+
+
+@event.listens_for(Engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
+    """Ensure SQLite enforces foreign key constraints (including ON DELETE RESTRICT) on every connection."""
+    if dbapi_connection.__class__.__module__.startswith("sqlite3"):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
 # Ensure sqlite directory exists if file-based
 if settings.DATABASE_URL.startswith("sqlite:///"):
@@ -166,6 +176,63 @@ def migrate_db(target_engine=None):
             if attempts_table_check:
                 conn.execute(
                     text("CREATE UNIQUE INDEX IF NOT EXISTS uq_login_attempts_key ON login_attempts(key);")
+                )
+
+            # Idempotent: add source_image_id column to vms if missing
+            vms_cols = {
+                row[1].lower()
+                for row in conn.execute(text("PRAGMA table_info(vms);")).fetchall()
+            }
+            if "source_image_id" not in vms_cols:
+                conn.execute(
+                    text("ALTER TABLE vms ADD COLUMN source_image_id INTEGER REFERENCES machine_images(id) ON DELETE RESTRICT;")
+                )
+            conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_vms_source_image_id ON vms(source_image_id);")
+            )
+
+            # Check if machine_images table exists, ensure unique indexes
+            images_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='machine_images';")
+            ).scalar()
+            if images_table_check:
+                dup_img_paths = conn.execute(
+                    text(
+                        """
+                        SELECT id, name, disk_path
+                        FROM machine_images
+                        WHERE lower(disk_path) IN (
+                            SELECT lower(disk_path)
+                            FROM machine_images
+                            GROUP BY lower(disk_path)
+                            HAVING count(*) > 1
+                        )
+                        ORDER BY lower(disk_path), id;
+                        """
+                    )
+                ).fetchall()
+                if dup_img_paths:
+                    conflict_details = [
+                        {"id": r[0], "name": r[1], "disk_path": r[2]} for r in dup_img_paths
+                    ]
+                    raise MigrationError(
+                        f"SQLite migration aborted: found {len(dup_img_paths)} duplicate image disk_path(s) "
+                        f"in 'machine_images' table: {conflict_details}.",
+                        details={"conflicts": conflict_details},
+                    )
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_machine_images_disk_path_nocase ON machine_images(disk_path COLLATE NOCASE);")
+                )
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_machine_images_name_version_nocase ON machine_images(name COLLATE NOCASE, image_version COLLATE NOCASE);")
+                )
+
+            builds_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='machine_image_builds';")
+            ).scalar()
+            if builds_table_check:
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_machine_image_builds_status ON machine_image_builds(status);")
                 )
 
             conn.commit()

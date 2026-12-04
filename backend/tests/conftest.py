@@ -109,6 +109,23 @@ class MockHypervisorDriver(BaseHypervisorDriver):
             "new_size_gb": new_size_gb,
         })
 
+    async def clone_disk_independent(
+        self,
+        source_vmdk: Path,
+        dest_vmdk: Path,
+        timeout: Optional[int] = None,
+    ) -> dict:
+        p = Path(dest_vmdk)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+        return {
+            "dest_path": str(p.resolve()),
+            "disk_format": "monolithicSparse",
+            "virtual_size_gb": 20,
+            "physical_size_bytes": p.stat().st_size,
+            "independent": True,
+        }
+
 
 @pytest.fixture
 def mock_driver():

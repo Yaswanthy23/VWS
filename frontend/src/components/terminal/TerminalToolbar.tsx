@@ -3,6 +3,8 @@
 import React from "react";
 import {
   AlertTriangle,
+  ClipboardPaste,
+  ExternalLink,
   Maximize2,
   Minimize2,
   PowerOff,
@@ -21,11 +23,14 @@ export interface TerminalToolbarProps {
   vmStatus: VMStatus;
   hasCredentials: boolean | null;
   isFullscreen: boolean;
+  isStandaloneWindow?: boolean;
   terminalDimensions?: { cols: number; rows: number };
   lastPongTime?: Date | null;
   onConnect: () => void;
   onDisconnect: () => void;
   onClear: () => void;
+  onPaste?: () => void;
+  onOpenNewWindow?: () => void;
   onToggleFullscreen: () => void;
 }
 
@@ -35,11 +40,14 @@ export const TerminalToolbar: React.FC<TerminalToolbarProps> = ({
   vmStatus,
   hasCredentials,
   isFullscreen,
+  isStandaloneWindow = false,
   terminalDimensions = { cols: 80, rows: 24 },
   lastPongTime,
   onConnect,
   onDisconnect,
   onClear,
+  onPaste,
+  onOpenNewWindow,
   onToggleFullscreen,
 }) => {
   const isConnected = connectionState === "Connected";
@@ -174,6 +182,20 @@ export const TerminalToolbar: React.FC<TerminalToolbarProps> = ({
           </Button>
         )}
 
+        {onPaste && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onPaste}
+            title="Paste from clipboard (Ctrl+P)"
+            aria-label="Paste from clipboard"
+            className="text-slate-600 hover:text-slate-800 text-xs py-1.5"
+            icon={<ClipboardPaste className="w-3.5 h-3.5" />}
+          >
+            Paste
+          </Button>
+        )}
+
         <Button
           variant="outline"
           size="sm"
@@ -186,23 +208,39 @@ export const TerminalToolbar: React.FC<TerminalToolbarProps> = ({
           Clear
         </Button>
 
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onToggleFullscreen}
-          title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-          aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-          className="text-slate-600 hover:text-slate-800 text-xs py-1.5"
-          icon={
-            isFullscreen ? (
-              <Minimize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5" />
-            )
-          }
-        >
-          {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-        </Button>
+        {onOpenNewWindow && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onOpenNewWindow}
+            title="Open another terminal in a new browser tab"
+            aria-label="Open new terminal tab"
+            className="text-slate-600 hover:text-slate-800 text-xs py-1.5"
+            icon={<ExternalLink className="w-3.5 h-3.5" />}
+          >
+            New Tab
+          </Button>
+        )}
+
+        {!isStandaloneWindow && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={onToggleFullscreen}
+            title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+            aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+            className="text-slate-600 hover:text-slate-800 text-xs py-1.5"
+            icon={
+              isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )
+            }
+          >
+            {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+          </Button>
+        )}
       </div>
     </div>
   );
