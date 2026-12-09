@@ -96,3 +96,15 @@ class BaseHypervisorDriver(ABC):
         """
         pass
 
+    async def disconnect_device(
+        self,
+        vmx_path: str,
+        device_name: str = "ide1:0",
+        timeout: Optional[int] = None,
+    ) -> None:
+        """
+        Disconnects a named virtual device (e.g. 'ide1:0' CD-ROM) on a running VM
+        without shutting down or interrupting the guest OS.
+        """
+        return None
+

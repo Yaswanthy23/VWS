@@ -13,6 +13,8 @@ import type {
   LoginRequest,
   LoginResponse,
   LogoutResponse,
+  MachineImageListResponse,
+  MachineImageResponse,
   PowerActionRequest,
   RegisterVMRequest,
   SSHTestConnectionRequest,
@@ -470,6 +472,24 @@ export class ApiClient {
       return this.request<VMInstallationDetailResponse>(
         `/api/v1/vms/${encodeURIComponent(vmId)}/installation/retry`,
         { method: "POST" }
+      );
+    },
+  };
+
+  // ==========================================
+  // Machine Images API (P6.4-C)
+  // ==========================================
+  public readonly images = {
+    list: async (): Promise<MachineImageListResponse> => {
+      return this.request<MachineImageListResponse>("/api/v1/images", {
+        method: "GET",
+      });
+    },
+
+    get: async (imageId: number): Promise<MachineImageResponse> => {
+      return this.request<MachineImageResponse>(
+        `/api/v1/images/${encodeURIComponent(imageId)}`,
+        { method: "GET" }
       );
     },
   };

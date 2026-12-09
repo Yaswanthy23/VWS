@@ -94,7 +94,9 @@ class VMResponse(BaseModel):
     cpus: int
     memory_mb: int
     disk_gb: Optional[int] = None
+    disk_physical_bytes: Optional[int] = None
     guest_os: str
+    source_image_id: Optional[int] = None
     created_at: datetime
     updated_at: datetime
 
@@ -256,6 +258,26 @@ class AutoinstallProvisionConfig(BaseModel):
         )
 
 
+class CloudInitProvisionConfig(BaseModel):
+    """Per-VM NoCloud cloud-init customization when provisioning from a Golden Image."""
+    real_name: str = Field(default="Ubuntu User", min_length=1, max_length=100)
+    hostname: str = Field(..., min_length=1, max_length=64)
+    username: str = Field(..., min_length=1, max_length=32)
+    password: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    ssh_authorized_keys: Optional[List[str]] = Field(default=None)
+    private_key: Optional[str] = Field(default=None)
+    allow_ssh_password: bool = Field(default=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"CloudInitProvisionConfig(hostname={self.hostname!r}, username={self.username!r}, "
+            f"password={'***' if self.password else None}, private_key={'***' if self.private_key else None})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
 class VMInstallationSummary(BaseModel):
     id: int
     vm_id: int
@@ -263,6 +285,10 @@ class VMInstallationSummary(BaseModel):
     hostname: str
     username: str
     instance_id: str
+    source_vmdk_bytes: Optional[int] = None
+    clone_initial_bytes: Optional[int] = None
+    clone_post_boot_bytes: Optional[int] = None
+    clone_ready_bytes: Optional[int] = None
     created_at: datetime
     updated_at: datetime
 
@@ -281,6 +307,12 @@ class VMInstallationDetailResponse(BaseModel):
     hostname: str
     username: str
     instance_id: str
+    source_vmdk_bytes: Optional[int] = None
+    clone_initial_bytes: Optional[int] = None
+    clone_post_boot_bytes: Optional[int] = None
+    clone_ready_bytes: Optional[int] = None
+    seed_cleanup_pending: bool = False
+    seed_cleanup_error: Optional[str] = None
     error_message: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -299,10 +331,15 @@ class ProvisionVMRequest(BaseModel):
     disk_gb: int = Field(default=20, ge=1, le=2048, description="Virtual disk capacity in GB")
     network_mode: NetworkMode = Field(default=NetworkMode.NAT, description="Network adapter mode")
     iso_path: Optional[str] = Field(default=None, description="Optional path to an ISO in approved directories")
+    source_image_id: Optional[int] = Field(default=None, ge=1, description="Optional Golden Machine Image ID to clone")
     start_after_creation: bool = Field(default=False, description="Whether to power on the VM after creation")
     autoinstall: Optional[AutoinstallProvisionConfig] = Field(
         default=None,
         description="Optional unattended Ubuntu Autoinstall configuration",
+    )
+    cloud_init: Optional[CloudInitProvisionConfig] = Field(
+        default=None,
+        description="Cloud-init customization when provisioning from a Golden Image",
     )
 
 

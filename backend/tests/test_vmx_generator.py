@@ -152,3 +152,23 @@ class TestVMXGenerator:
     def test_escape_vmx_value_escapes_quotes(self):
         escaped = escape_vmx_value('value "with" quotes')
         assert escaped == 'value \\"with\\" quotes'
+
+    def test_seed_iso_without_install_iso_uses_ide1_0_master(self):
+        seed_file = r"C:\mini-cloud\vms_storage\val\seed.iso"
+        content = generate_vmx_content(
+            display_name="vws-val-8",
+            guest_os="ubuntu-64",
+            cpus=2,
+            memory_mb=2048,
+            disk_filename="validate.vmdk",
+            network_type="nat",
+            iso_path=None,
+            seed_iso_path=seed_file,
+            boot_order="hdd,cdrom",
+        )
+        assert 'ide1:0.present = "TRUE"' in content
+        assert f'ide1:0.fileName = "{seed_file}"' in content
+        assert 'ide1:0.deviceType = "cdrom-image"' in content
+        assert 'ide1:0.startConnected = "TRUE"' in content
+        assert "ide1:1" not in content
+        assert 'bios.bootOrder = "hdd,cdrom"' in content

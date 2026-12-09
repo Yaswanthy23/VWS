@@ -275,6 +275,26 @@ class VMwareWorkstationDriver(BaseHypervisorDriver):
             logger.warning("Failed to query guest IP for %s: %s", canonical_path, e)
             return None
 
+    async def disconnect_device(
+        self,
+        vmx_path: str,
+        device_name: str = "ide1:0",
+        timeout: Optional[int] = None,
+    ) -> None:
+        """
+        Disconnects a named virtual device (such as 'ide1:0') from a running VM via
+        `vmrun -T ws disconnectNamedDevice <vmx_path> <device_name>`, releasing the
+        host file handle on mounted ISO images without interrupting the guest OS.
+        """
+        canonical_path = str(Path(vmx_path).resolve())
+        clean_dev = (device_name or "").strip()
+        if clean_dev not in ("ide1:0", "ide1:1", "ide0:0", "ide0:1", "sata0:0", "sata0:1"):
+            raise ValueError(f"Unsupported virtual device name for disconnect: {device_name!r}")
+        await self._execute_vmrun(
+            ["disconnectNamedDevice", canonical_path, clean_dev],
+            timeout=int(timeout or settings.COMMAND_TIMEOUT_SECONDS),
+        )
+
     async def create_disk(
         self,
         disk_path: Path,

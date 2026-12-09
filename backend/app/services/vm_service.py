@@ -224,8 +224,12 @@ class VMService:
                 logger.warning("Failed to sync runtime status for VM %s: %s", vm_id, e)
 
         resp = VMResponse.model_validate(record)
-        _, disk_gb = get_primary_vmdk_info(Path(record.vmx_path))
+        vmdk_path, disk_gb = get_primary_vmdk_info(Path(record.vmx_path))
         resp.disk_gb = disk_gb
+        try:
+            resp.disk_physical_bytes = vmdk_path.stat().st_size if vmdk_path and vmdk_path.exists() else None
+        except OSError:
+            resp.disk_physical_bytes = None
         return resp
 
     async def _execute_lifecycle_op(
@@ -392,7 +396,7 @@ class VMService:
                 "Hard stop requires explicit confirmation (confirm=true) to prevent data corruption."
             )
         action_name = "STOP_HARD" if req.mode == PowerMode.HARD else "STOP_SOFT"
-        return await self._execute_lifecycle_op(
+        resp = await self._execute_lifecycle_op(
             db=db,
             vm_id=vm_id,
             action_name=action_name,
@@ -400,6 +404,22 @@ class VMService:
             driver_fn=lambda path: self.driver.stop(path, mode=req.mode),
             client_ip=client_ip,
         )
+        if resp.status == VMStatus.STOPPED:
+            await self._cleanup_pending_seed_iso_after_stop(db, vm_id)
+        return resp
+
+    async def _cleanup_pending_seed_iso_after_stop(self, db: Session, vm_id: int) -> None:
+        """
+        Best-effort deferred seed ISO cleanup after an intentional VM stop.
+        Never blocks or fails the stop operation itself.
+        """
+        try:
+            from app.services.installation_orchestrator import InstallationOrchestrator
+
+            orch = InstallationOrchestrator(driver=self.driver)
+            await orch.cleanup_pending_seed_iso(vm_id, db=db)
+        except Exception as exc:
+            logger.warning("Deferred seed ISO cleanup after stop failed for VM %d: %s", vm_id, exc)
 
     async def graceful_restart_vm(
         self,
@@ -648,11 +668,34 @@ class VMService:
                         )
                     vm_dir_to_delete = vm_dir
 
+                from app.models.orm import VMInstallationRecord
+                pending_seed = False
+                if delete_files and vm_dir_to_delete:
+                    inst_rec = db.query(VMInstallationRecord).filter_by(vm_id=vm_id).first()
+                    if inst_rec and inst_rec.seed_cleanup_pending and inst_rec.seed_iso_path:
+                        seed_p = Path(inst_rec.seed_iso_path).resolve()
+                        if not seed_p.is_relative_to(vm_dir_to_delete):
+                            raise SecurityValidationError(
+                                "Refusing to delete pending seed ISO outside the VM's validated storage directory."
+                            )
+                        pending_seed = True
+
                 success = VMRepository.delete(db, vm_id)
 
                 if delete_files and vm_dir_to_delete and vm_dir_to_delete.exists():
                     shutil.rmtree(vm_dir_to_delete)
                     logger.info("Deleted VM directory from disk: %s", vm_dir_to_delete)
+                    if pending_seed:
+                        AuditRepository.create_entry(
+                            db=db,
+                            action="SEED_ISO_CLEANUP",
+                            vm_id=vm_id,
+                            vm_name=record.name,
+                            vmx_path=record.vmx_path,
+                            status=AuditStatus.SUCCESS,
+                            client_ip=client_ip,
+                            details="Removed pending seed ISO during VM directory deletion",
+                        )
 
                 elapsed_ms = (time.perf_counter() - start_time) * 1000.0
                 AuditRepository.update_entry(

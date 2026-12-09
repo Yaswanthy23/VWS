@@ -139,22 +139,10 @@ class TerminalService:
                 f"Could not retrieve SSH public host key from {target_host}:{port}: {str(e)}"
             )
 
-        known_hosts_path = get_known_hosts_file_path()
-        exported = host_key.export_public_key("openssh").decode("utf-8").strip()
+        from app.core.ssh_security import register_known_host
 
-        # Cleanly replace any existing conflicting or outdated entries for this target host
-        lines = []
-        if known_hosts_path.exists():
-            for line in known_hosts_path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if (
-                    stripped
-                    and not stripped.startswith(f"{target_host} ")
-                    and not stripped.startswith(f"[{target_host}]:")
-                ):
-                    lines.append(stripped)
-        lines.append(f"{target_host} {exported}")
-        known_hosts_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        exported = host_key.export_public_key("openssh").decode("utf-8").strip()
+        register_known_host(target_host, port, exported, known_hosts_path=get_known_hosts_file_path())
 
         AuditRepository.create_entry(
             db=self.db,

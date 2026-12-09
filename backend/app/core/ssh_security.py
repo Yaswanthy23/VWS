@@ -194,3 +194,52 @@ def validate_ssh_port(port: int) -> int:
     if not isinstance(port, int) or port < 1 or port > 65535:
         raise ValidationError(f"Invalid SSH port '{port}'. Must be between 1 and 65535.")
     return port
+
+
+def register_known_host(
+    host: str,
+    port: int,
+    exported_public_key: str,
+    *,
+    known_hosts_path: Optional[Path] = None,
+) -> Path:
+    """
+    Validates host/port and OpenSSH public key format, then atomically replaces any
+    existing entry for that host in `known_hosts` and appends the trusted key.
+    """
+    import base64
+    import binascii
+
+    target_host = resolve_and_validate_host(host)
+    validate_ssh_port(port)
+
+    clean_key = (exported_public_key or "").strip()
+    if not clean_key or "\n" in clean_key or "\r" in clean_key or "\x00" in clean_key:
+        raise SSHSecurityError("Invalid SSH host public key: empty or contains forbidden control characters.")
+
+    parts = clean_key.split()
+    if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-sha2-", "sk-")):
+        raise SSHSecurityError("Invalid SSH public key format: expected OpenSSH '<algorithm> <base64>' string.")
+    try:
+        raw_blob = base64.b64decode(parts[1], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise SSHSecurityError(f"Invalid SSH public key base64 payload: {exc}") from exc
+    if not raw_blob:
+        raise SSHSecurityError("Invalid SSH public key: empty key payload.")
+
+    kh_path = known_hosts_path or get_known_hosts_file_path()
+    kh_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lines: list[str] = []
+    if kh_path.exists():
+        for line in kh_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if (
+                stripped
+                and not stripped.startswith(f"{target_host} ")
+                and not stripped.startswith(f"[{target_host}]:")
+            ):
+                lines.append(stripped)
+    lines.append(f"{target_host} {clean_key}")
+    kh_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return kh_path

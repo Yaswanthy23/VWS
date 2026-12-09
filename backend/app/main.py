@@ -46,27 +46,22 @@ async def lifespan(app: FastAPI):
                 require_credentials=False,
             )
 
-    # P5.5: Initialize installation orchestrator and recover any pending installations
-    from app.drivers.vmware_workstation import VMwareWorkstationDriver
-    from app.services.installation_orchestrator import InstallationOrchestrator
-    from app.services.installation_worker import installation_worker
-    from app.services.image_builder_worker import image_builder_worker
+    # P5.5 / P6.3.8: Initialize installation orchestrator & image builder via shared runtime helper
+    from app.services.worker_runtime import (
+        initialize_worker_runtime,
+        recover_worker_runtime,
+        shutdown_worker_runtime,
+    )
 
-    _driver = VMwareWorkstationDriver()
-    _orchestrator = InstallationOrchestrator(driver=_driver)
-    installation_worker.set_orchestrator(_orchestrator)
-    image_builder_worker.set_driver(_driver)
-
-    await installation_worker.recover_pending_installations()
-    await image_builder_worker.recover_pending_builds()
+    initialize_worker_runtime()
+    await recover_worker_runtime()
     logger.info("Installation orchestrator & image builder initialized.")
 
     yield
 
     # Shutdown
     logger.info("Shutting down MiniCloud backend. Cancelling installation & image build tasks...")
-    await image_builder_worker.cancel_all()
-    await installation_worker.cancel_all()
+    await shutdown_worker_runtime()
     logger.info("Closing active terminal sessions...")
     from app.core.terminal_registry import terminal_registry
     await terminal_registry.close_all()

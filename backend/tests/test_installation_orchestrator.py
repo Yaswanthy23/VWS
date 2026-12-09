@@ -915,3 +915,127 @@ class TestStage5RecoveryAndFailures:
              patch("app.services.installation_orchestrator._POLL_INTERVAL_SECONDS", 0.05):
             with pytest.raises(RuntimeError, match="cannot determine guest IP address"):
                 await orchestrator._resolve_guest_host(vm_record.id, in_memory_db, timeout=0.2, poll_interval=0.05)
+
+
+class TestGuestIPDiscoveryReliability:
+    @pytest.mark.asyncio
+    async def test_nat_dhcp_lease_respects_min_lease_utc(self, tmp_path):
+        from app.services.installation_orchestrator import _lookup_ip_from_vmware_dhcp_leases
+
+        lease_file = tmp_path / "vmnetdhcp.leases"
+        lease_file.write_text(
+            "lease 192.168.233.101 {\n"
+            "  starts 1 2026/12/01 08:00:00;\n"
+            "  hardware ethernet 00:0c:29:aa:bb:cc;\n"
+            "}\n"
+            "lease 192.168.233.155 {\n"
+            "  starts 4 2026/12/04 09:00:00;\n"
+            "  hardware ethernet 00:0c:29:aa:bb:cc;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        orig_read = Path.read_text
+        orig_exists = Path.exists
+
+        def fake_exists(self):
+            if str(self).endswith("vmnetdhcp.leases"):
+                return True
+            return orig_exists(self)
+
+        def fake_read(self, *args, **kwargs):
+            if str(self).endswith("vmnetdhcp.leases"):
+                return orig_read(lease_file, encoding="utf-8")
+            return orig_read(self, *args, **kwargs)
+
+        with patch.object(Path, "exists", fake_exists), patch.object(Path, "read_text", fake_read):
+            ip = _lookup_ip_from_vmware_dhcp_leases("00:0c:29:aa:bb:cc", min_start_utc="2026/12/04 08:00:00")
+            assert ip == "192.168.233.155"
+            none_ip = _lookup_ip_from_vmware_dhcp_leases("00:0c:29:aa:bb:cc", min_start_utc="2026/12/05 00:00:00")
+            assert none_ip is None
+
+    @pytest.mark.asyncio
+    async def test_arp_table_matches_exact_mac_and_ignores_stale_or_invalid_entries(self):
+        from app.services.installation_orchestrator import _lookup_ip_from_arp_table
+
+        arp_output = (
+            "Interface: 192.168.1.59 --- 0x10\n"
+            "  Internet Address      Physical Address      Type\n"
+            "  192.168.1.1           aa-bb-cc-dd-ee-ff     dynamic\n"
+            "  169.254.10.20         00-0c-29-11-22-33     dynamic\n"
+            "  192.168.1.255         ff-ff-ff-ff-ff-ff     static\n"
+            "  192.168.1.142         00-0c-29-11-22-33     dynamic\n"
+        )
+        proc = MagicMock(stdout=arp_output)
+        with patch("subprocess.run", return_value=proc):
+            assert await _lookup_ip_from_arp_table("00:0c:29:11:22:33") == "192.168.1.142"
+            assert await _lookup_ip_from_arp_table("00:0c:29:99:88:77") is None
+
+    @pytest.mark.asyncio
+    async def test_bridged_arp_discovery_runs_even_when_min_lease_utc_is_set(
+        self, in_memory_db: Session, vm_record: VMRecord, install_record: VMInstallationRecord
+    ):
+        from app.services.installation_orchestrator import InstallationOrchestrator
+
+        vmx = Path(vm_record.vmx_path)
+        vmx.parent.mkdir(parents=True, exist_ok=True)
+        vmx.write_text('ethernet0.generatedAddress = "00:0c:29:11:22:33"\n', encoding="utf-8")
+
+        driver = MagicMock()
+        driver.get_guest_ip = AsyncMock(side_effect=RuntimeError("VMware Tools not running"))
+        orchestrator = InstallationOrchestrator(driver=driver)
+
+        with patch("app.services.installation_orchestrator._lookup_ip_from_vmware_dhcp_leases", return_value=None), \
+             patch("app.services.installation_orchestrator._lookup_ip_from_arp_table", new=AsyncMock(return_value="192.168.1.142")):
+            host, port = await orchestrator._resolve_guest_host(
+                vm_record.id,
+                in_memory_db,
+                timeout=2.0,
+                poll_interval=0.05,
+                min_lease_utc="2026/12/04 00:00:00",
+            )
+        assert host == "192.168.1.142"
+        assert port == 22
+
+    @pytest.mark.asyncio
+    async def test_invalid_public_arp_ip_is_rejected(
+        self, in_memory_db: Session, vm_record: VMRecord, install_record: VMInstallationRecord
+    ):
+        from app.services.installation_orchestrator import InstallationOrchestrator
+
+        vmx = Path(vm_record.vmx_path)
+        vmx.parent.mkdir(parents=True, exist_ok=True)
+        vmx.write_text('ethernet0.generatedAddress = "00:0c:29:11:22:33"\n', encoding="utf-8")
+
+        driver = MagicMock()
+        driver.get_guest_ip = AsyncMock(return_value=None)
+        orchestrator = InstallationOrchestrator(driver=driver)
+
+        with patch("app.services.installation_orchestrator._lookup_ip_from_vmware_dhcp_leases", return_value=None), \
+             patch("app.services.installation_orchestrator._lookup_ip_from_arp_table", new=AsyncMock(return_value="8.8.8.8")):
+            with pytest.raises(RuntimeError, match="cannot determine guest IP address"):
+                await orchestrator._resolve_guest_host(
+                    vm_record.id,
+                    in_memory_db,
+                    timeout=0.2,
+                    poll_interval=0.05,
+                    min_lease_utc="2026/12/04 00:00:00",
+                )
+
+    @pytest.mark.asyncio
+    async def test_wait_for_guest_ssh_port_verifies_tcp_22(
+        self, in_memory_db: Session, vm_record: VMRecord, install_record: VMInstallationRecord
+    ):
+        from app.services.installation_orchestrator import InstallationOrchestrator
+
+        driver = MagicMock()
+        orchestrator = InstallationOrchestrator(driver=driver)
+        mock_writer = MagicMock()
+        mock_writer.close = MagicMock()
+        mock_writer.wait_closed = AsyncMock()
+
+        with patch.object(orchestrator, "_resolve_guest_host", new=AsyncMock(return_value=("192.168.233.140", 22))), \
+             patch("asyncio.open_connection", new=AsyncMock(return_value=(MagicMock(), mock_writer))):
+            host, port = await orchestrator._wait_for_guest_ssh_port(
+                vm_record.id, in_memory_db, timeout=2.0, poll_interval=0.05
+            )
+        assert (host, port) == ("192.168.233.140", 22)

@@ -43,9 +43,8 @@ export interface StopVMRequest {
   confirm?: boolean;
 }
 
-export interface GracefulRestartRequest {
-  // Empty body for POST /api/v1/vms/{id}/restart
-}
+// Empty body for POST /api/v1/vms/{id}/restart
+export type GracefulRestartRequest = Record<string, never>;
 
 export interface HardResetRequest {
   confirm?: boolean;
@@ -65,6 +64,8 @@ export interface VMResponse {
   memory_mb: number;
   disk_gb?: number | null;
   guest_os: string;
+  source_image_id?: number | null;
+  disk_physical_bytes?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -287,6 +288,51 @@ export interface VMInstallationDetailResponse {
   completed_at?: string | null;
 }
 
+export type ImageStatus =
+  | "CREATING"
+  | "VALIDATING"
+  | "AVAILABLE"
+  | "FAILED"
+  | "DELETING";
+
+export type ImageValidationStatus = "PENDING" | "PASSED" | "FAILED";
+
+export interface MachineImageResponse {
+  id: number;
+  name: string;
+  description?: string | null;
+  os_type: string;
+  os_version: string;
+  image_version: string;
+  disk_path?: string | null;
+  disk_format: string;
+  disk_controller: string;
+  firmware_type: string;
+  virtual_disk_size: number;
+  physical_disk_size: number;
+  checksum_sha256?: string | null;
+  status: ImageStatus;
+  validation_status: ImageValidationStatus;
+  dependent_vm_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MachineImageListResponse {
+  total: number;
+  images: MachineImageResponse[];
+}
+
+export interface CloudInitProvisionConfig {
+  real_name?: string;
+  hostname: string;
+  username: string;
+  password?: string | null;
+  ssh_authorized_keys?: string[] | null;
+  private_key?: string | null;
+  allow_ssh_password?: boolean;
+}
+
 export interface ProvisionVMRequest {
   name: string;
   description?: string | null;
@@ -299,6 +345,8 @@ export interface ProvisionVMRequest {
   iso_path?: string | null;
   start_after_creation: boolean;
   autoinstall?: AutoinstallProvisionConfig | null;
+  source_image_id?: number | null;
+  cloud_init?: CloudInitProvisionConfig | null;
 }
 
 export interface ProvisionVMResponse {

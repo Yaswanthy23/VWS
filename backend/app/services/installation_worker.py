@@ -32,9 +32,17 @@ class InstallationWorkerRegistry:
         self._tasks: Dict[int, asyncio.Task] = {}
         self._orchestrator: Optional["InstallationOrchestrator"] = None
 
-    def set_orchestrator(self, orchestrator: "InstallationOrchestrator") -> None:
+    def set_orchestrator(self, orchestrator: Optional["InstallationOrchestrator"]) -> None:
         """Inject the orchestrator instance (called during lifespan startup)."""
         self._orchestrator = orchestrator
+
+    def has_orchestrator(self) -> bool:
+        """Return True if an orchestrator has been registered."""
+        return self._orchestrator is not None
+
+    def get_orchestrator(self) -> Optional["InstallationOrchestrator"]:
+        """Return the registered orchestrator, if any."""
+        return self._orchestrator
 
     def is_running(self, vm_id: int) -> bool:
         """Return True if an active (non-done) task exists for vm_id."""
@@ -134,13 +142,30 @@ class InstallationWorkerRegistry:
             )
             if not pending_records:
                 logger.info("[worker] No pending installations to recover on startup")
-                return
-            logger.info(
-                "[worker] Recovering %d pending installation(s) on startup",
-                len(pending_records)
+            else:
+                logger.info(
+                    "[worker] Recovering %d pending installation(s) on startup",
+                    len(pending_records)
+                )
+                for record in pending_records:
+                    self.submit_installation(record.vm_id)
+
+            # Recover any deferred seed ISO cleanups (e.g. previous WinError 32 lock)
+            deferred_cleanups = (
+                db.query(VMInstallationRecord)
+                .filter(
+                    VMInstallationRecord.seed_cleanup_pending.is_(True),
+                    VMInstallationRecord.seed_iso_path.isnot(None),
+                )
+                .all()
             )
-            for record in pending_records:
-                self.submit_installation(record.vm_id)
+            if deferred_cleanups and self._orchestrator is not None:
+                logger.info(
+                    "[worker] Retrying %d deferred seed ISO cleanup(s) on startup",
+                    len(deferred_cleanups),
+                )
+                for rec in deferred_cleanups:
+                    await self._orchestrator.cleanup_pending_seed_iso(rec.vm_id)
         except Exception as exc:
             logger.warning("[worker] Error during installation recovery: %s", exc)
         finally:

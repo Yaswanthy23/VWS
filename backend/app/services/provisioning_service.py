@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import os
 import re
 import shutil
@@ -12,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.config import settings
 from app.core.exceptions import (
     ConflictError,
+    NotFoundError,
     PathNotAllowedError,
     SecurityValidationError,
     ValidationError,
@@ -30,6 +32,8 @@ from app.models.domain import (
     GuestOSInfo,
     HostResourceInfoResponse,
     ISOFileInfo,
+    ImageStatus,
+    ImageValidationStatus,
     ProvisionVMRequest,
     ProvisionVMResponse,
     SSHAuthType,
@@ -41,10 +45,13 @@ from app.models.domain import (
 )
 from app.models.orm import VMInstallationRecord, VMRecord
 from app.repositories.audit_repo import AuditRepository
+from app.repositories.image_repo import ImageRepository
 from app.repositories.vm_repo import VMRepository
 from app.services.autoinstall_boot_iso import AutoinstallBootISOPreparer
 from app.services.autoinstall_config import AutoinstallConfigService, AutoinstallInput
+from app.services.cloud_init_config import CloudInitConfigService, CloudInitInput
 from app.services.credential_service import CredentialService
+from app.services.image_service import ImageService
 from app.services.seed_iso_builder import SeedISOBuilder
 
 _SAFE_VM_NAME_RE = re.compile(r"^[a-zA-Z0-9_-][a-zA-Z0-9 _-]{0,63}$")
@@ -281,14 +288,20 @@ class VMProvisioningService:
         8. Optionally powers on the VM after creation.
         """
         clean_name = (req.name or "").strip()
+        image_mode = req.source_image_id is not None
         autoinstall_enabled = bool(req.autoinstall and req.autoinstall.enabled)
+        audit_details = (
+            f"source_image_id={req.source_image_id}"
+            if image_mode
+            else ("autoinstall=enabled" if autoinstall_enabled else None)
+        )
         audit_entry = AuditRepository.create_entry(
             db=db,
             action="PROVISION",
             vm_name=clean_name or None,
             mode=req.network_mode.value,
             client_ip=client_ip,
-            details="autoinstall=enabled" if autoinstall_enabled else None,
+            details=audit_details,
         )
 
         start_time = time.perf_counter()
@@ -366,8 +379,102 @@ class VMProvisioningService:
                         "Ubuntu 24.04.4 Autoinstall requires at least 10 GB of virtual disk space."
                     )
 
-            # 6. Validate optional ISO path
-            validated_iso = self._validate_iso_path(req.iso_path)
+            # 6. Validate provisioning strategy: Golden Image vs ISO/blank
+            if image_mode and (req.iso_path or autoinstall_enabled):
+                raise ValidationError(
+                    "Golden Image provisioning (source_image_id) cannot be combined with iso_path or autoinstall."
+                )
+            if not image_mode and req.cloud_init is not None:
+                raise ValidationError("cloud_init customization is only supported when source_image_id is provided.")
+
+            validated_ci_input: Optional[CloudInitInput] = None
+            ephemeral_ci_private_key: Optional[str] = None
+            src_img = None
+            source_vmdk_bytes: Optional[int] = None
+            image_svc: Optional[ImageService] = None
+            if image_mode:
+                if req.cloud_init is None:
+                    raise ValidationError(
+                        "Golden Image provisioning requires cloud_init configuration (hostname, username, and password or SSH key)."
+                    )
+                if clean_os != "ubuntu-64":
+                    raise ValidationError("Golden Image provisioning is currently supported only for 'ubuntu-64'.")
+
+                raw_keys = [k.strip() for k in (req.cloud_init.ssh_authorized_keys or []) if k and k.strip()]
+                raw_private_key = (req.cloud_init.private_key or "").strip() or None
+                allow_pw_ssh = bool(req.cloud_init.allow_ssh_password)
+
+                if raw_keys:
+                    # Option 2 / Option 3: Custom public key requires a backend-verifiable credential
+                    if not raw_private_key and not (allow_pw_ssh and req.cloud_init.password):
+                        raise ValidationError(
+                            "Supplying ssh_authorized_keys requires either private_key or "
+                            "allow_ssh_password=True with a password for backend SSH readiness verification."
+                        )
+                    effective_keys = raw_keys
+                elif allow_pw_ssh:
+                    # Option 3: Explicit password-based SSH
+                    if not req.cloud_init.password:
+                        raise ValidationError(
+                            "allow_ssh_password=True requires a guest password when no ssh_authorized_keys are provided."
+                        )
+                    effective_keys = None
+                else:
+                    # Option 1 (Recommended): Generate ephemeral Ed25519 keypair, keep SSH password auth disabled
+                    import asyncssh
+                    eph_key = asyncssh.generate_private_key("ssh-ed25519")
+                    ephemeral_ci_private_key = eph_key.export_private_key().decode("utf-8")
+                    eph_pub = eph_key.export_public_key().decode("utf-8").strip()
+                    effective_keys = [eph_pub]
+
+                validated_ci_input = CloudInitConfigService.validate_input(
+                    CloudInitInput(
+                        vm_id=1,
+                        real_name=req.cloud_init.real_name,
+                        hostname=req.cloud_init.hostname,
+                        username=req.cloud_init.username,
+                        password=req.cloud_init.password,
+                        ssh_authorized_keys=effective_keys,
+                        allow_ssh_password=allow_pw_ssh,
+                    )
+                )
+                image_svc = ImageService(db=db, driver=self.driver)
+                src_img = ImageRepository.get_by_id(db, req.source_image_id)  # type: ignore[arg-type]
+                if not src_img:
+                    raise NotFoundError(f"Machine image ID {req.source_image_id} not found.")
+                if src_img.status != ImageStatus.AVAILABLE.value:
+                    raise ConflictError(
+                        f"Machine image ID {src_img.id} is in state '{src_img.status}' (must be AVAILABLE)."
+                    )
+                if src_img.validation_status != ImageValidationStatus.PASSED.value:
+                    raise ConflictError(
+                        f"Machine image ID {src_img.id} validation status is '{src_img.validation_status}' (must be PASSED)."
+                    )
+                src_vmdk = image_svc.storage.validate_image_path(src_img.disk_path)
+                if not src_vmdk.exists() or not src_vmdk.is_file():
+                    raise NotFoundError(f"Registered Golden Image VMDK not found on disk: {src_vmdk}")
+                desc_head = src_vmdk.open("rb").read(8192).decode("latin-1", errors="replace")
+                if 'createType="monolithicSparse"' not in desc_head or "parentCID=ffffffff" not in desc_head:
+                    raise ConflictError(
+                        f"Source Golden Image '{src_img.name}:{src_img.image_version}' failed VMDK descriptor integrity check."
+                    )
+                if not src_img.checksum_sha256:
+                    raise ConflictError(f"Source Golden Image ID {src_img.id} has no recorded SHA-256 checksum.")
+                h = hashlib.sha256()
+                with src_vmdk.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        h.update(chunk)
+                if h.hexdigest().lower() != src_img.checksum_sha256.lower():
+                    raise ConflictError(
+                        f"Source Golden Image ID {src_img.id} failed SHA-256 integrity verification."
+                    )
+                source_vmdk_bytes = src_vmdk.stat().st_size
+                if req.disk_gb < src_img.virtual_disk_size:
+                    raise ValidationError(
+                        f"Requested disk capacity ({req.disk_gb} GB) cannot be smaller than Golden Image virtual size ({src_img.virtual_disk_size} GB)."
+                    )
+
+            validated_iso = None if image_mode else self._validate_iso_path(req.iso_path)
 
             # 6b. Validate Autoinstall prerequisites and prepare/reuse cached boot ISO
             validated_ai_input: Optional[AutoinstallInput] = None
@@ -413,14 +520,35 @@ class VMProvisioningService:
             vm_dir.mkdir(parents=True, exist_ok=False)
             created_vm_dir = True
 
-            # 9. Create growable sparse VMDK disk (-t 0)
-            await self.driver.create_disk(
-                disk_path=vmdk_path,
-                size_gb=req.disk_gb,
-                adapter_type="lsilogic",
-                disk_type=0,
-                timeout=settings.DISK_CREATE_TIMEOUT_SECONDS,
-            )
+            # 9. Create or clone growable sparse VMDK disk (-t 0)
+            clone_initial_bytes: Optional[int] = None
+            if image_mode and src_img is not None and image_svc is not None:
+                await image_svc.create_independent_disk_from_image(
+                    image_id=src_img.id,
+                    dest_vmdk_path=vmdk_path,
+                    user_id=user_id,
+                    client_ip=client_ip,
+                    timeout=settings.IMAGE_CLONE_TIMEOUT_SECONDS,
+                )
+                clone_desc = vmdk_path.open("rb").read(8192).decode("latin-1", errors="replace")
+                if "parentCID=ffffffff" not in clone_desc:
+                    raise RuntimeError("Cloned VMDK failed independence check (parentCID != ffffffff).")
+                clone_initial_bytes = vmdk_path.stat().st_size
+                if req.disk_gb > src_img.virtual_disk_size:
+                    await self.driver.expand_disk(
+                        disk_path=vmdk_path,
+                        new_size_gb=req.disk_gb,
+                        timeout=settings.DISK_CREATE_TIMEOUT_SECONDS,
+                    )
+                    clone_initial_bytes = vmdk_path.stat().st_size
+            else:
+                await self.driver.create_disk(
+                    disk_path=vmdk_path,
+                    size_gb=req.disk_gb,
+                    adapter_type="lsilogic",
+                    disk_type=0,
+                    timeout=settings.DISK_CREATE_TIMEOUT_SECONDS,
+                )
 
             # 10. Register new VM record (flush to obtain vm.id before seed ISO & credentials)
             new_vm = VMRecord(
@@ -431,6 +559,7 @@ class VMProvisioningService:
                 cpus=req.cpus,
                 memory_mb=req.memory_mb,
                 guest_os=clean_os,
+                source_image_id=src_img.id if (image_mode and src_img is not None) else None,
             )
             db.add(new_vm)
             db.flush()
@@ -438,7 +567,21 @@ class VMProvisioningService:
             seed_iso_path: Optional[Path] = None
             bundle = None
             final_ai_input: Optional[AutoinstallInput] = None
-            if autoinstall_enabled and validated_ai_input is not None and effective_iso is not None:
+            final_ci_input: Optional[CloudInitInput] = None
+            if image_mode and validated_ci_input is not None:
+                final_ci_input = CloudInitInput(
+                    vm_id=new_vm.id,
+                    real_name=validated_ci_input.real_name,
+                    hostname=validated_ci_input.hostname,
+                    username=validated_ci_input.username,
+                    password=validated_ci_input.password,
+                    ssh_authorized_keys=validated_ci_input.ssh_authorized_keys,
+                    allow_ssh_password=validated_ci_input.allow_ssh_password,
+                )
+                bundle = CloudInitConfigService().generate_bundle(final_ci_input)
+                seed_result = SeedISOBuilder().build_seed_iso(vm_dir=vm_dir, bundle=bundle)
+                seed_iso_path = seed_result.iso_path
+            elif autoinstall_enabled and validated_ai_input is not None and effective_iso is not None:
                 ai_service = AutoinstallConfigService()
                 final_ai_input = AutoinstallInput(
                     vm_id=new_vm.id,
@@ -453,6 +596,11 @@ class VMProvisioningService:
 
             # 11. Generate and write VMX configuration BEFORE committing credentials/installation records
             try:
+                boot_order = (
+                    "hdd,cdrom"
+                    if image_mode
+                    else ("cdrom,hdd" if (effective_iso or seed_iso_path) else None)
+                )
                 vmx_content = generate_vmx_content(
                     display_name=clean_name,
                     guest_os=clean_os,
@@ -460,16 +608,66 @@ class VMProvisioningService:
                     memory_mb=req.memory_mb,
                     disk_filename=vmdk_filename,
                     network_type=req.network_mode.value,
-                    iso_path=effective_iso,
+                    iso_path=None if image_mode else effective_iso,
                     seed_iso_path=seed_iso_path,
-                    boot_order="cdrom,hdd" if (effective_iso or seed_iso_path) else None,
+                    boot_order=boot_order,
                 )
+                if image_mode:
+                    vmx_content += 'uuid.action = "create"\n'
             except VMXValidationError as exc:
                 raise ValidationError(str(exc))
 
             vmx_path.write_text(vmx_content, encoding="utf-8")
 
-            if autoinstall_enabled and final_ai_input is not None and bundle is not None and seed_iso_path is not None:
+            if image_mode and final_ci_input is not None and bundle is not None and seed_iso_path is not None:
+                install_record = VMInstallationRecord(
+                    vm_id=new_vm.id,
+                    status="INSTALLATION_PENDING",
+                    guest_os=clean_os,
+                    real_name=final_ci_input.real_name,
+                    hostname=final_ci_input.hostname,
+                    username=final_ci_input.username,
+                    instance_id=bundle.instance_id,
+                    seed_iso_path=str(seed_iso_path),
+                    boot_iso_path=None,
+                    source_vmdk_bytes=source_vmdk_bytes,
+                    clone_initial_bytes=clone_initial_bytes,
+                    phase_detail="Queued for Golden Image cloud-init boot",
+                )
+                db.add(install_record)
+                db.flush()
+
+                ci_private_key = (
+                    req.cloud_init.private_key.strip()
+                    if req.cloud_init and req.cloud_init.private_key and req.cloud_init.private_key.strip()
+                    else ephemeral_ci_private_key
+                )
+                if ci_private_key:
+                    CredentialService(db).save_credentials(
+                        vm_id=new_vm.id,
+                        req=VMCredentialCreateRequest(
+                            auth_type=SSHAuthType.PRIVATE_KEY,
+                            username=final_ci_input.username,
+                            port=22,
+                            secret=ci_private_key,
+                        ),
+                        user_id=user_id,
+                        client_ip=client_ip,
+                    )
+                elif final_ci_input.allow_ssh_password and final_ci_input.password:
+                    CredentialService(db).save_credentials(
+                        vm_id=new_vm.id,
+                        req=VMCredentialCreateRequest(
+                            auth_type=SSHAuthType.PASSWORD,
+                            username=final_ci_input.username,
+                            port=22,
+                            secret=final_ci_input.password,
+                        ),
+                        user_id=user_id,
+                        client_ip=client_ip,
+                    )
+                installation_summary = VMInstallationSummary.model_validate(install_record)
+            elif autoinstall_enabled and final_ai_input is not None and bundle is not None and seed_iso_path is not None:
                 install_record = VMInstallationRecord(
                     vm_id=new_vm.id,
                     status="INSTALLATION_PENDING",
@@ -551,8 +749,8 @@ class VMProvisioningService:
         started = False
         start_error: Optional[str] = None
         if req.start_after_creation:
-            if autoinstall_enabled and installation_summary is not None:
-                # Autoinstall VMs: hand off to the installation orchestrator
+            if (autoinstall_enabled or image_mode) and installation_summary is not None:
+                # Autoinstall / Golden Image VMs: hand off to the installation orchestrator
                 # (it will start the VM, monitor installation, and update status)
                 try:
                     from app.services.installation_worker import installation_worker

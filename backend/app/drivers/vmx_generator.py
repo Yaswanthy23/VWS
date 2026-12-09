@@ -199,7 +199,7 @@ def generate_vmx_content(
         'ehci.present = "TRUE"',
     ]
 
-    # CD/DVD ISO mapping
+    # CD/DVD ISO mapping (never attach ide1:1 slave without an ide1:0 master)
     if safe_iso_path:
         lines.extend([
             "",
@@ -209,21 +209,29 @@ def generate_vmx_content(
             'ide1:0.deviceType = "cdrom-image"',
             'ide1:0.startConnected = "TRUE"',
         ])
+        if safe_seed_iso_path:
+            lines.extend([
+                "",
+                "# Secondary CD/DVD Drive (Autoinstall CIDATA Seed ISO)",
+                'ide1:1.present = "TRUE"',
+                f'ide1:1.fileName = "{safe_seed_iso_path}"',
+                'ide1:1.deviceType = "cdrom-image"',
+                'ide1:1.startConnected = "TRUE"',
+            ])
+    elif safe_seed_iso_path:
+        lines.extend([
+            "",
+            "# CD/DVD Drive (Cloud-init CIDATA Seed ISO)",
+            'ide1:0.present = "TRUE"',
+            f'ide1:0.fileName = "{safe_seed_iso_path}"',
+            'ide1:0.deviceType = "cdrom-image"',
+            'ide1:0.startConnected = "TRUE"',
+        ])
     else:
         lines.extend([
             "",
             "# CD/DVD Drive (Disconnected)",
             'ide1:0.present = "FALSE"',
-        ])
-
-    if safe_seed_iso_path:
-        lines.extend([
-            "",
-            "# Secondary CD/DVD Drive (Autoinstall CIDATA Seed ISO)",
-            'ide1:1.present = "TRUE"',
-            f'ide1:1.fileName = "{safe_seed_iso_path}"',
-            'ide1:1.deviceType = "cdrom-image"',
-            'ide1:1.startConnected = "TRUE"',
         ])
 
     if clean_boot_order:

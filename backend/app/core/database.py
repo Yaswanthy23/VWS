@@ -191,6 +191,28 @@ def migrate_db(target_engine=None):
                 text("CREATE INDEX IF NOT EXISTS ix_vms_source_image_id ON vms(source_image_id);")
             )
 
+            # Idempotent: add storage measurement columns to vm_installations if missing
+            inst_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vm_installations';")
+            ).scalar()
+            if inst_table_check:
+                inst_cols = {
+                    row[1].lower()
+                    for row in conn.execute(text("PRAGMA table_info(vm_installations);")).fetchall()
+                }
+                for col_name, col_def in (
+                    ("source_vmdk_bytes", "INTEGER"),
+                    ("clone_initial_bytes", "INTEGER"),
+                    ("clone_post_boot_bytes", "INTEGER"),
+                    ("clone_ready_bytes", "INTEGER"),
+                    ("seed_cleanup_pending", "BOOLEAN NOT NULL DEFAULT 0"),
+                    ("seed_cleanup_error", "TEXT"),
+                ):
+                    if col_name not in inst_cols:
+                        conn.execute(
+                            text(f"ALTER TABLE vm_installations ADD COLUMN {col_name} {col_def};")
+                        )
+
             # Check if machine_images table exists, ensure unique indexes
             images_table_check = conn.execute(
                 text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='machine_images';")

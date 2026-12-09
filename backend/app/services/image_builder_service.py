@@ -124,58 +124,84 @@ class ImageBuilderService:
         password: str,
         command: str,
         timeout: int = 120,
+        input_data: Optional[str] = None,
     ) -> Tuple[int, str, str]:
         known_hosts_path = get_known_hosts_file_path()
-        known_hosts_arg = str(known_hosts_path) if known_hosts_path.exists() else None
         async with asyncssh.connect(
             host=host,
             port=port,
             username=username,
             password=password,
-            known_hosts=known_hosts_arg,
+            known_hosts=str(known_hosts_path),
             connect_timeout=settings.SSH_CONNECT_TIMEOUT_SECONDS,
         ) as conn:
-            res = await asyncio.wait_for(conn.run(command, check=False), timeout=timeout)
+            res = await asyncio.wait_for(
+                conn.run(command, input=input_data, check=False),
+                timeout=timeout,
+            )
             return res.exit_status or 0, (res.stdout or "").strip(), (res.stderr or "").strip()
 
     async def _resolve_ip_by_vmx(self, vmx_path: str, timeout: int = 180) -> str:
-        """Resolves guest IP for an unregistered disposable validation VM via vmrun/DHCP/ARP."""
-        mac = _get_vmx_mac_address(vmx_path)
+        """Resolves guest IP for an unregistered disposable validation VM via DHCP lease -> vmrun -> ARP."""
+        min_start_utc = datetime.now(timezone.utc).strftime("%Y/%m/%d %H:%M:%S")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            mac = _get_vmx_mac_address(vmx_path)
+            if mac:
+                lease_ip = _lookup_ip_from_vmware_dhcp_leases(mac, min_start_utc=min_start_utc)
+                if lease_ip:
+                    try:
+                        validated = resolve_and_validate_host(lease_ip)
+                        logger.info("[image-builder] Validation VM IP from DHCP lease (%s): %s", mac, validated)
+                        return validated
+                    except Exception:
+                        pass
             try:
                 ip = await self._driver.get_guest_ip(vmx_path)
                 if ip and ip.strip():
-                    return resolve_and_validate_host(ip.strip())
+                    validated = resolve_and_validate_host(ip.strip())
+                    logger.info("[image-builder] Validation VM IP from vmrun: %s", validated)
+                    return validated
             except Exception:
                 pass
             if mac:
-                lease_ip = _lookup_ip_from_vmware_dhcp_leases(mac)
-                if lease_ip:
-                    try:
-                        return resolve_and_validate_host(lease_ip)
-                    except Exception:
-                        pass
                 arp_ip = await _lookup_ip_from_arp_table(mac)
                 if arp_ip:
                     try:
-                        return resolve_and_validate_host(arp_ip)
+                        validated = resolve_and_validate_host(arp_ip)
+                        logger.info("[image-builder] Validation VM IP from ARP MAC match (%s): %s", mac, validated)
+                        return validated
                     except Exception:
                         pass
             await asyncio.sleep(3)
         raise RuntimeError(f"Could not resolve guest IP for validation VM within {timeout}s.")
 
     async def _trust_host_key_for_host(self, host: str, port: int = 22) -> None:
-        from app.core.ssh_security import append_known_host, get_known_hosts_file_path
-        from app.providers.asyncssh_provider import AsyncSSHProvider
+        from app.core.ssh_security import register_known_host, validate_ssh_port
 
-        provider = AsyncSSHProvider()
-        key_type, pub_key, _ = await provider.fetch_host_key(
-            host=host,
-            port=port,
-            timeout=settings.SSH_CONNECT_TIMEOUT_SECONDS,
-        )
-        append_known_host(get_known_hosts_file_path(), host, port, key_type, pub_key)
+        target_host = resolve_and_validate_host(host)
+        target_port = validate_ssh_port(port)
+
+        try:
+            host_key = await asyncio.wait_for(
+                asyncssh.get_server_host_key(target_host, target_port),
+                timeout=settings.SSH_CONNECT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to retrieve SSH host public key from {target_host}:{target_port}: {exc}"
+            ) from exc
+
+        if host_key is None:
+            raise RuntimeError(f"SSH server at {target_host}:{target_port} returned no host public key.")
+
+        exported = host_key.export_public_key("openssh").decode("utf-8").strip()
+        fingerprint = host_key.get_fingerprint()
+        if not exported or not fingerprint:
+            raise RuntimeError(f"Invalid SSH host key or fingerprint from {target_host}:{target_port}.")
+
+        register_known_host(target_host, target_port, exported)
+        logger.info("[image-builder] Trusted SSH host key for %s:%d (%s)", target_host, target_port, fingerprint)
 
     async def _cleanup_owned_vm_resources(
         self,
@@ -184,14 +210,16 @@ class ImageBuilderService:
         vm_id: Optional[int],
         vmx_path_str: Optional[str],
         label: str,
-    ) -> None:
+    ) -> Optional[str]:
         """
         Safely stops and removes ONLY VMs whose ownership is verified via
         persisted build records and approved VM storage directories.
+        Returns an error string if cleanup failed, or None on success.
         """
         if not vmx_path_str and not vm_id:
-            return
+            return None
 
+        errors: list[str] = []
         if vmx_path_str:
             try:
                 vmx_path = Path(vmx_path_str).resolve()
@@ -201,7 +229,7 @@ class ImageBuilderService:
                         label,
                         vmx_path,
                     )
-                    return
+                    return f"{label} path outside allowed directories: {vmx_path}"
 
                 try:
                     status = await self._driver.get_vm_status(str(vmx_path))
@@ -215,9 +243,11 @@ class ImageBuilderService:
 
                 vm_dir = vmx_path.parent
                 if vm_dir.exists() and is_path_within_allowed(vm_dir, settings.ALLOWED_VM_DIRECTORIES):
-                    shutil.rmtree(vm_dir, ignore_errors=True)
+                    shutil.rmtree(vm_dir, ignore_errors=False)
             except Exception as exc:
-                logger.warning("[image-builder] Failed filesystem cleanup for %s (%s): %s", label, vmx_path_str, exc)
+                msg = f"{label} filesystem cleanup failed ({vmx_path_str}): {exc}"
+                logger.warning("[image-builder] %s", msg)
+                errors.append(msg)
 
         if vm_id is not None:
             try:
@@ -228,7 +258,11 @@ class ImageBuilderService:
                         db.commit()
             except Exception as exc:
                 db.rollback()
-                logger.warning("[image-builder] Failed DB cleanup for %s VM ID %s: %s", label, vm_id, exc)
+                msg = f"{label} DB cleanup failed (VM ID {vm_id}): {exc}"
+                logger.warning("[image-builder] %s", msg)
+                errors.append(msg)
+
+        return "; ".join(errors) if errors else None
 
     def _update_build(
         self,
@@ -284,6 +318,9 @@ class ImageBuilderService:
                 raise NotFoundError(f"Image build ID {build_id} not found.")
 
             storage_dir = self._resolve_vm_storage_dir(req.storage_directory)
+            from app.services.worker_runtime import assert_image_builder_runtime_ready
+            assert_image_builder_runtime_ready()
+
             builder_name = f"vws-img-builder-{build_id}-{uuid.uuid4().hex[:6]}"
             builder_hostname = f"vws-builder-{build_id}"
 
@@ -322,6 +359,10 @@ class ImageBuilderService:
             )
             build.builder_vm_id = prov_res.vm.id
             build.builder_vmx_path = prov_res.vm.vmx_path
+            if prov_res.start_error:
+                raise RuntimeError(
+                    f"Builder VM provisioning failed to start Autoinstall orchestration: {prov_res.start_error}"
+                )
             if prov_res.installation is None:
                 raise RuntimeError("Builder VM provisioning did not initialize an Autoinstall installation record.")
             self._update_build(
@@ -366,10 +407,10 @@ class ImageBuilderService:
 
             # Verify / install minimal packages (openssh-server, open-vm-tools, cloud-init)
             pkg_cmd = (
-                "sudo bash -c '"
+                "sudo -S -p '' bash -c '"
                 "dpkg -s openssh-server open-vm-tools cloud-init >/dev/null 2>&1 || "
                 "(apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server open-vm-tools cloud-init); "
-                "dpkg-query -W -f=\"${Package}=${Version};\" openssh-server open-vm-tools cloud-init"
+                "dpkg-query -W -f=\"\\${Package}=\\${Version};\" openssh-server open-vm-tools cloud-init"
                 "'"
             )
             rc, pkg_out, pkg_err = await self._ssh_exec(
@@ -379,6 +420,7 @@ class ImageBuilderService:
                 password=ssh_pass,
                 command=pkg_cmd,
                 timeout=300,
+                input_data=f"{ssh_pass}\n",
             )
             if rc != 0:
                 raise RuntimeError(f"Minimal package verification/install failed (exit={rc}): {pkg_err or pkg_out}")
@@ -398,16 +440,17 @@ class ImageBuilderService:
             # Confirm sshd config and cloud-init binary before removing SSH host keys
             rc_chk, _, err_chk = await self._ssh_exec(
                 host=builder_ip, port=builder_port, username=ssh_user, password=ssh_pass,
-                command="sudo sshd -t && command -v cloud-init >/dev/null && command -v ssh-keygen >/dev/null",
+                command="sudo -S -p '' bash -c 'sshd -t && command -v cloud-init >/dev/null && command -v ssh-keygen >/dev/null'",
                 timeout=30,
+                input_data=f"{ssh_pass}\n",
             )
             if rc_chk != 0:
                 raise RuntimeError(f"Pre-sysprep validation failed; aborting before key removal: {err_chk}")
 
-            # Perform safe guest cleanup & detached clean shutdown (removes temporary builder user)
+            # Perform safe guest cleanup synchronously (with set -e), then detached userdel + poweroff
             cleanup_script = (
-                "sudo nohup bash -c '"
-                "sleep 1; "
+                "sudo -S -p '' bash -c '"
+                "set -e; "
                 "rm -f /var/lib/vws-autoinstall-complete /var/lib/vws-cloud-init-complete; "
                 "rm -f /etc/ssh/sshd_config.d/60-vws-pwauth.conf; "
                 "rm -f /etc/systemd/system/vws-open-vm-tools.service && systemctl daemon-reload; "
@@ -416,22 +459,24 @@ class ImageBuilderService:
                 "truncate -s 0 /etc/machine-id; "
                 "ln -sf /etc/machine-id /var/lib/dbus/machine-id; "
                 "rm -f /etc/ssh/ssh_host_*; "
-                f"userdel -rf {builder_username} || true; "
                 "rm -rf /tmp/* /var/tmp/* /root/.bash_history; "
                 "truncate -s 0 /var/log/wtmp /var/log/btmp /var/log/lastlog || true; "
                 "apt-get clean; "
                 "sync; "
-                "systemctl poweroff"
-                "' >/dev/null 2>&1 &"
+                f"nohup bash -c \"sleep 2; userdel -rf {builder_username} || true; sync; systemctl poweroff\" >/dev/null 2>&1 &"
+                "'"
             )
-            await self._ssh_exec(
+            rc_clean, out_clean, err_clean = await self._ssh_exec(
                 host=builder_ip,
                 port=builder_port,
                 username=ssh_user,
                 password=ssh_pass,
                 command=cleanup_script,
-                timeout=30,
+                timeout=60,
+                input_data=f"{ssh_pass}\n",
             )
+            if rc_clean != 0:
+                raise RuntimeError(f"Guest sysprep failed (exit={rc_clean}): {err_clean or out_clean}")
 
             # 4. Wait until VMware confirms builder VM is powered off & unlocked
             powered_off = await _wait_for_vm_in_vmrun_list(
@@ -471,13 +516,6 @@ class ImageBuilderService:
             build.image_id = img_resp.id
             db.commit()
 
-            image_svc.transition_state(
-                img_resp.id,
-                MachineImageStateUpdateRequest(status=ImageStatus.VALIDATING),
-                user_id=user_id,
-                client_ip=client_ip,
-            )
-
             candidate_vmdk = Path(img_resp.disk_path)
             t_cap_start = time.perf_counter()
             cap_info = await self._driver.clone_disk_independent(
@@ -494,6 +532,17 @@ class ImageBuilderService:
             build.virtual_disk_size = cap_info["virtual_size_gb"]
             build.physical_disk_size = cap_info["physical_size_bytes"]
             db.commit()
+
+            image_svc.transition_state(
+                img_resp.id,
+                MachineImageStateUpdateRequest(
+                    status=ImageStatus.VALIDATING,
+                    physical_disk_size=cap_info["physical_size_bytes"],
+                    checksum_sha256=sha256,
+                ),
+                user_id=user_id,
+                client_ip=client_ip,
+            )
 
             # 6. Validate candidate image via disposable validation VM
             self._update_build(
@@ -541,6 +590,7 @@ class ImageBuilderService:
                 seed_iso_path=val_seed.iso_path,
                 boot_order="hdd,cdrom",
             )
+            val_vmx_text += 'uuid.action = "create"\n'
             val_vmx.write_text(val_vmx_text, encoding="utf-8")
 
             await self._driver.start(str(val_vmx), gui=False)
@@ -620,20 +670,29 @@ class ImageBuilderService:
             )
         except asyncio.CancelledError:
             if build:
+                await self._mark_image_failed_safe(db, image_svc, build.image_id)
+                cleanup_errs = [
+                    err
+                    for err in (
+                        await self._cleanup_owned_vm_resources(
+                            db, vm_id=None, vmx_path_str=build.validation_vmx_path, label="validation-vm"
+                        ),
+                        await self._cleanup_owned_vm_resources(
+                            db, vm_id=build.builder_vm_id, vmx_path_str=build.builder_vmx_path, label="builder-vm"
+                        ),
+                    )
+                    if err
+                ]
+                err_msg = "Cancelled by administrator or server shutdown."
+                if cleanup_errs:
+                    err_msg += f" Cleanup errors: {'; '.join(cleanup_errs)}"
                 self._update_build(
                     db,
                     build,
                     status=ImageBuildStatus.CANCELLED,
                     phase_detail="Image build cancelled",
-                    error_message="Cancelled by administrator or server shutdown.",
+                    error_message=err_msg,
                     completed=True,
-                )
-                await self._mark_image_failed_safe(db, image_svc, build.image_id)
-                await self._cleanup_owned_vm_resources(
-                    db, vm_id=None, vmx_path_str=build.validation_vmx_path, label="validation-vm"
-                )
-                await self._cleanup_owned_vm_resources(
-                    db, vm_id=build.builder_vm_id, vmx_path_str=build.builder_vmx_path, label="builder-vm"
                 )
             AuditRepository.update_entry(
                 db=db,
@@ -645,28 +704,37 @@ class ImageBuilderService:
             raise
         except Exception as exc:
             logger.error("[image-builder] Build ID=%d failed: %s", build_id, exc)
+            err_msg = str(exc)
             if build:
+                await self._mark_image_failed_safe(db, image_svc, build.image_id)
+                cleanup_errs = [
+                    err
+                    for err in (
+                        await self._cleanup_owned_vm_resources(
+                            db, vm_id=None, vmx_path_str=build.validation_vmx_path, label="validation-vm"
+                        ),
+                        await self._cleanup_owned_vm_resources(
+                            db, vm_id=build.builder_vm_id, vmx_path_str=build.builder_vmx_path, label="builder-vm"
+                        ),
+                    )
+                    if err
+                ]
+                if cleanup_errs:
+                    err_msg = f"{err_msg}; Cleanup errors: {'; '.join(cleanup_errs)}"
                 self._update_build(
                     db,
                     build,
                     status=ImageBuildStatus.FAILED,
                     phase_detail="Image build failed",
-                    error_message=str(exc),
+                    error_message=err_msg,
                     completed=True,
-                )
-                await self._mark_image_failed_safe(db, image_svc, build.image_id)
-                await self._cleanup_owned_vm_resources(
-                    db, vm_id=None, vmx_path_str=build.validation_vmx_path, label="validation-vm"
-                )
-                await self._cleanup_owned_vm_resources(
-                    db, vm_id=build.builder_vm_id, vmx_path_str=build.builder_vmx_path, label="builder-vm"
                 )
             AuditRepository.update_entry(
                 db=db,
                 entry_id=audit_entry.id,
                 status=AuditStatus.FAILED,
                 execution_time_ms=(time.perf_counter() - t_start) * 1000.0,
-                error_message=str(exc),
+                error_message=err_msg,
             )
         finally:
             db.close()

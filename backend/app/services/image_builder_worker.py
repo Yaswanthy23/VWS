@@ -26,6 +26,9 @@ class ImageBuilderWorkerRegistry:
     def set_driver(self, driver: BaseHypervisorDriver) -> None:
         self._service = ImageBuilderService(driver=driver)
 
+    def has_driver(self) -> bool:
+        return self._service is not None
+
     def is_running(self, build_id: int) -> bool:
         task = self._tasks.get(build_id)
         return task is not None and not task.done()
@@ -40,6 +43,8 @@ class ImageBuilderWorkerRegistry:
     ) -> bool:
         if self._service is None:
             raise RuntimeError("ImageBuilderWorkerRegistry driver is not initialized.")
+        from app.services.worker_runtime import assert_image_builder_runtime_ready
+        assert_image_builder_runtime_ready()
         if self.is_running(build_id):
             return False
 

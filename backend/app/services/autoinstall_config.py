@@ -323,6 +323,7 @@ class AutoinstallConfigService:
                 "      match:\n"
                 "        name: \"en*\"\n"
                 "      dhcp4: true\n"
+                "      dhcp-identifier: mac\n"
                 "EOF\n"
                 "chmod 600 /target/etc/netplan/99-vws-dhcp.yaml"
             ),
@@ -346,7 +347,7 @@ class AutoinstallConfigService:
                     "\n"
                     "[Service]\n"
                     "Type=oneshot\n"
-                    "ExecStart=/bin/sh -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y open-vm-tools && systemctl disable vws-open-vm-tools.service'\n"
+                    "ExecStart=/bin/sh -c 'for i in 1 2 3 4 5; do apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y open-vm-tools && systemctl disable vws-open-vm-tools.service && exit 0; sleep 10; done; exit 1'\n"
                     "\n"
                     "[Install]\n"
                     "WantedBy=multi-user.target\n"
@@ -386,6 +387,7 @@ class AutoinstallConfigService:
                         "all-en": {
                             "match": {"name": "en*"},
                             "dhcp4": True,
+                            "dhcp-identifier": "mac",
                         }
                     },
                 },

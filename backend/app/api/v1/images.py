@@ -60,7 +60,7 @@ def get_image_build(
 
 
 @router.post("/builds", response_model=MachineImageBuildResponse, status_code=status.HTTP_202_ACCEPTED)
-def start_image_build(
+async def start_image_build(
     req: MachineImageBuildRequest,
     current_user: AuthenticatedUser = Depends(require_permission("image:write")),
     client_ip: str = Depends(get_client_ip),

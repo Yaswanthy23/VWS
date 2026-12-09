@@ -50,6 +50,7 @@ _VALID_TRANSITIONS: Dict[str, list[str]] = {
     InstallationStatus.INSTALLER_BOOTING: [
         InstallationStatus.INSTALLER_BOOTING,  # phase detail update
         InstallationStatus.INSTALLING,
+        InstallationStatus.VERIFYING_GUEST,  # Golden Image direct cloud-init verification
         InstallationStatus.FAILED,
     ],
     InstallationStatus.INSTALLING: [
@@ -116,6 +117,22 @@ def _get_vmx_mac_address(vmx_path: str) -> Optional[str]:
     return None
 
 
+def _get_vmx_network_mode(vmx_path: str) -> Optional[str]:
+    """Extract ethernet0.connectionType (e.g. 'nat', 'bridged', 'hostonly') from a .vmx file."""
+    try:
+        content = Path(vmx_path).read_text(encoding="utf-8", errors="replace")
+        m = re.search(
+            r'^ethernet0\.connectionType\s*=\s*"([^"]+)"',
+            content,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        if m:
+            return m.group(1).strip().lower()
+    except OSError:
+        pass
+    return None
+
+
 def _lookup_ip_from_vmware_dhcp_leases(
     mac_address: str,
     min_start_utc: Optional[str] = None,
@@ -137,6 +154,9 @@ def _lookup_ip_from_vmware_dhcp_leases(
     )
     hw_re = re.compile(r"hardware\s+ethernet\s+([0-9a-fA-F:]+)\s*;", re.IGNORECASE)
     starts_re = re.compile(r"starts\s+\d+\s+(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s*;", re.IGNORECASE)
+    ends_re = re.compile(r"ends\s+\d+\s+(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s*;", re.IGNORECASE)
+    from datetime import datetime, timezone
+    now_utc_str = datetime.now(timezone.utc).strftime("%Y/%m/%d %H:%M:%S")
 
     best_ip: Optional[str] = None
     best_ts: str = ""
@@ -155,6 +175,9 @@ def _lookup_ip_from_vmware_dhcp_leases(
                 ts = sm.group(1) if sm else ""
                 if min_start_utc and ts and ts < min_start_utc:
                     continue
+                em = ends_re.search(body)
+                if em and em.group(1) < now_utc_str:
+                    continue
                 if ts >= best_ts:
                     best_ts = ts
                     best_ip = ip_addr.strip()
@@ -164,11 +187,18 @@ def _lookup_ip_from_vmware_dhcp_leases(
 
 
 async def _lookup_ip_from_arp_table(mac_address: str) -> Optional[str]:
-    """Best-effort correlation of VM MAC address with the host ARP cache."""
+    """
+    Correlate a VM's exact MAC address with the host ARP/neighbor cache.
+    Ignores incomplete, broadcast, multicast, or non-IPv4 entries.
+    """
     import subprocess
 
     mac_colon = mac_address.strip().lower().replace("-", ":")
     mac_dash = mac_colon.replace(":", "-")
+    mac_token_re = re.compile(
+        rf"(?<![0-9a-f]){re.escape(mac_colon)}|{re.escape(mac_dash)}(?![0-9a-f])",
+        re.IGNORECASE,
+    )
 
     def _query_arp() -> Optional[str]:
         try:
@@ -177,15 +207,23 @@ async def _lookup_ip_from_arp_table(mac_address: str) -> Optional[str]:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                shell=False,
             )
             for line in proc.stdout.splitlines():
                 lower = line.lower()
-                if mac_dash in lower or mac_colon in lower:
-                    m = re.search(r"(\d+\.\d+\.\d+\.\d+)", line)
+                if "incomplete" in lower or "ff-ff-ff-ff-ff-ff" in lower or "ff:ff:ff:ff:ff:ff" in lower:
+                    continue
+                if mac_token_re.search(lower):
+                    m = re.search(r"\b(\d+\.\d+\.\d+\.\d+)\b", line)
                     if m:
-                        return m.group(1)
-        except Exception:
-            pass
+                        candidate_ip = m.group(1)
+                        # Reject multicast/broadcast/APIPA
+                        first_octet = int(candidate_ip.split(".")[0])
+                        if first_octet >= 224 or candidate_ip.startswith("169.254."):
+                            continue
+                        return candidate_ip
+        except Exception as exc:
+            logger.debug("[orchestrator] ARP lookup failed: %s", exc)
         return None
 
     loop = asyncio.get_running_loop()
@@ -475,6 +513,7 @@ class InstallationOrchestrator:
         vmx_path = vm.vmx_path
         boot_iso_path = record.boot_iso_path
         seed_iso_path_str = record.seed_iso_path
+        is_image_provision = boot_iso_path is None and vm.source_image_id is not None
 
         if not vmx_path or not Path(vmx_path).exists():
             raise RuntimeError(f"VMX file not found: {vmx_path}")
@@ -487,8 +526,12 @@ class InstallationOrchestrator:
         if record.status == InstallationStatus.INSTALLATION_PENDING:
             from app.core.exceptions import VMAlreadyRunningError
 
-            _transition(db, record, InstallationStatus.INSTALLER_BOOTING,
-                        phase_detail="Starting VM headlessly with Autoinstall boot media")
+            boot_detail = (
+                "Starting VM headlessly from Golden Image"
+                if is_image_provision
+                else "Starting VM headlessly with Autoinstall boot media"
+            )
+            _transition(db, record, InstallationStatus.INSTALLER_BOOTING, phase_detail=boot_detail)
             try:
                 async with vm_lock_manager.acquire(vm_id):
                     try:
@@ -521,8 +564,22 @@ class InstallationOrchestrator:
                     f"{settings.AUTOINSTALL_BOOT_TIMEOUT_SECONDS}s"
                 )
 
-            _transition(db, record, InstallationStatus.INSTALLING,
-                        phase_detail="Ubuntu installer is active – waiting for installation to complete")
+            if is_image_provision:
+                record.clone_post_boot_bytes = _vmdk_size(vmx_path)
+                db.commit()
+                _transition(
+                    db,
+                    record,
+                    InstallationStatus.VERIFYING_GUEST,
+                    phase_detail="VM booted from Golden Image – waiting for cloud-init and SSH",
+                )
+            else:
+                _transition(
+                    db,
+                    record,
+                    InstallationStatus.INSTALLING,
+                    phase_detail="Ubuntu installer is active – waiting for installation to complete",
+                )
 
         # ------------------------------------------------------------------ #
         # 4. INSTALLING: wait for installer completion                         #
@@ -623,8 +680,13 @@ class InstallationOrchestrator:
             # SSH authentication test (strictly validates against known_hosts)
             await self._verify_ssh_auth(vm_id, host, port, db)
 
-            # Verify deterministic guest-side completion marker
-            await self._verify_guest_marker(vm_id, host, port, db)
+            # Verify deterministic guest-side completion marker / cloud-init identity
+            if is_image_provision:
+                await self._verify_cloud_init_guest(vm_id, host, port, db, record)
+                record.clone_ready_bytes = _vmdk_size(vmx_path)
+                db.commit()
+            else:
+                await self._verify_guest_marker(vm_id, host, port, db)
 
             # Persist discovered host IP on VMCredentialRecord if host_override is unset
             # so TerminalService WebSocket & ssh/test work even without open-vm-tools.
@@ -640,6 +702,10 @@ class InstallationOrchestrator:
             # Mark VM as running in DB
             VMRepository.update_status(db, vm_id, VMStatus.RUNNING.value)
             db.commit()
+
+            # Detach ide1:0 & clean up seed.iso AFTER cloud-init completion and READY transition
+            if is_image_provision and seed_iso_path_str:
+                await self._cleanup_seed_iso_safe(seed_iso_path_str, db, record, vmx_path=vmx_path)
 
             logger.info(
                 "[orchestrator] VM %d installation READY. SSH: %s@%s:%s",
@@ -673,8 +739,11 @@ class InstallationOrchestrator:
         avoiding stale DHCP leases from the installer phase.
         """
         effective_timeout = timeout if timeout is not None else settings.AUTOINSTALL_VERIFY_TIMEOUT_SECONDS
+        last_resolve_error: Optional[str] = None
+        ip_resolved = False
 
         async def _poll() -> tuple[str, int]:
+            nonlocal last_resolve_error, ip_resolved
             while True:
                 try:
                     host, port = await self._resolve_guest_host(
@@ -683,6 +752,8 @@ class InstallationOrchestrator:
                         poll_interval=1.0,
                         min_lease_utc=min_lease_utc,
                     )
+                    ip_resolved = True
+                    last_resolve_error = None
                     try:
                         _, writer = await asyncio.wait_for(
                             asyncio.open_connection(host, port),
@@ -696,14 +767,16 @@ class InstallationOrchestrator:
                         return host, port
                     except (ConnectionRefusedError, OSError, asyncio.TimeoutError):
                         pass
-                except RuntimeError:
-                    # IP not yet available in this iteration; keep polling
-                    pass
+                except RuntimeError as exc:
+                    # IP not yet available in this iteration; preserve reason and keep polling
+                    last_resolve_error = str(exc)
                 await asyncio.sleep(poll_interval)
 
         try:
             return await asyncio.wait_for(_poll(), timeout=effective_timeout)
         except asyncio.TimeoutError:
+            if not ip_resolved and last_resolve_error:
+                raise RuntimeError(last_resolve_error)
             raise RuntimeError(
                 f"VM {vm_id}: guest SSH port not reachable within {effective_timeout}s"
             )
@@ -730,28 +803,156 @@ class InstallationOrchestrator:
 
         await loop.run_in_executor(None, _do_update)
 
+    async def _is_vm_running_in_vmware(self, vmx_path: str) -> bool:
+        """Confirm via both get_vm_status and list_running_vms whether VMX is running."""
+        status = await self._driver.get_vm_status(vmx_path)
+        if status != VMStatus.STOPPED:
+            return True
+        try:
+            running = await self._driver.list_running_vms()
+            canonical = str(Path(vmx_path).resolve()).lower()
+            return any(str(Path(p).resolve()).lower() == canonical for p in running)
+        except Exception:
+            return status != VMStatus.STOPPED
+
     async def _cleanup_seed_iso_safe(
         self,
         seed_iso_path_str: str,
         db: Session,
         record: VMInstallationRecord,
+        *,
+        vmx_path: Optional[str] = None,
     ) -> None:
-        """Securely delete seed ISO and clear path in DB."""
+        """
+        Safely clean up seed ISO while respecting VMware Windows file locks:
+        - Validates seed_path is inside ALLOWED_VM_DIRECTORIES and the VM's own directory.
+        - While owning VM is running: disconnects ide1:0 once and tries at most once
+          (never repeatedly retrying while running). On lock failure, persists
+          seed_cleanup_pending=True without failing a READY VM.
+        - When VM is fully stopped: detaches seed ISO from .vmx if still referenced,
+          retries a small bounded number of times (3x) for Windows handle release,
+          clears pending state on success, and records SEED_ISO_CLEANUP audit entry.
+        """
+        from app.core.security import is_path_within_allowed
+        from app.drivers.vmx_generator import update_vmx_boot_and_media
+        from app.models.domain import AuditStatus
+        from app.repositories.audit_repo import AuditRepository
+
+        seed_path = Path(seed_iso_path_str).resolve()
+        if vmx_path:
+            if not is_path_within_allowed(seed_path, settings.ALLOWED_VM_DIRECTORIES):
+                logger.warning("[orchestrator] Refusing seed ISO cleanup outside allowed dirs: %s", seed_path)
+                return
+            vm_dir = Path(vmx_path).resolve().parent
+            if not seed_path.is_relative_to(vm_dir):
+                logger.warning(
+                    "[orchestrator] Refusing seed ISO cleanup outside VM directory (%s): %s",
+                    vm_dir,
+                    seed_path,
+                )
+                return
+
+        is_running = await self._is_vm_running_in_vmware(vmx_path) if vmx_path else False
         loop = asyncio.get_running_loop()
+
+        if is_running and vmx_path:
+            try:
+                await self._driver.disconnect_device(vmx_path, "ide1:0")
+            except Exception as exc:
+                logger.debug("[orchestrator] disconnect_device('ide1:0') for %s: %s", vmx_path, exc)
+            max_attempts = 1  # Never repeatedly retry while VM is running
+        else:
+            if vmx_path and Path(vmx_path).exists():
+                await self._wait_for_vmx_unlocked(vmx_path, timeout=5.0)
+                try:
+                    vmx_text = Path(vmx_path).read_text(encoding="utf-8", errors="replace")
+                    if "seed.iso" in vmx_text.lower():
+                        updated = update_vmx_boot_and_media(
+                            vmx_text,
+                            iso_path="",
+                            iso_connected=False,
+                            seed_iso_path="",
+                            seed_connected=False,
+                            boot_order="hdd,cdrom",
+                        )
+                        Path(vmx_path).write_text(updated, encoding="utf-8")
+                except Exception as exc:
+                    logger.debug("[orchestrator] VMX seed detach before cleanup skipped: %s", exc)
+            max_attempts = 3  # Bounded retries for Windows handle release after stop
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                await loop.run_in_executor(
+                    None,
+                    SeedISOBuilder().cleanup_seed_iso,
+                    seed_path,
+                )
+                record.seed_iso_path = None
+                record.seed_cleanup_pending = False
+                record.seed_cleanup_error = None
+                db.commit()
+                AuditRepository.create_entry(
+                    db=db,
+                    action="SEED_ISO_CLEANUP",
+                    vm_id=record.vm_id,
+                    vmx_path=vmx_path,
+                    status=AuditStatus.SUCCESS,
+                    details=f"Removed seed ISO {seed_path.name}",
+                )
+                logger.info("[orchestrator] Seed ISO cleaned up: %s", seed_iso_path_str)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.4)
+
+        record.seed_cleanup_pending = True
+        record.seed_cleanup_error = str(last_exc)[:500] if last_exc else "Unknown cleanup error"
+        db.commit()
         try:
-            await loop.run_in_executor(
-                None,
-                SeedISOBuilder().cleanup_seed_iso,
-                Path(seed_iso_path_str),
+            AuditRepository.create_entry(
+                db=db,
+                action="SEED_ISO_CLEANUP",
+                vm_id=record.vm_id,
+                vmx_path=vmx_path,
+                status=AuditStatus.FAILED,
+                error_message=record.seed_cleanup_error,
+                details="Deferred seed ISO cleanup (seed_cleanup_pending=True)",
             )
-            record.seed_iso_path = None
-            db.commit()
-            logger.info("[orchestrator] Seed ISO cleaned up: %s", seed_iso_path_str)
-        except Exception as exc:
-            logger.warning(
-                "[orchestrator] Seed ISO cleanup failed (non-fatal): %s – %s",
-                seed_iso_path_str, exc
-            )
+        except Exception:
+            pass
+        logger.warning(
+            "[orchestrator] Seed ISO cleanup deferred (seed_cleanup_pending=True) for %s: %s",
+            seed_iso_path_str,
+            last_exc,
+        )
+
+    async def cleanup_pending_seed_iso(self, vm_id: int, *, db: Optional[Session] = None) -> bool:
+        """
+        Retry deferred seed ISO cleanup ONLY when VMware confirms the VM is fully stopped.
+        Never attempts deletion while the owning VM is running.
+        """
+        owns_db = db is None
+        sess = db or SessionLocal()
+        try:
+            record = sess.query(VMInstallationRecord).filter_by(vm_id=vm_id).first()
+            if not record or not record.seed_cleanup_pending or not record.seed_iso_path:
+                return True
+            vm = VMRepository.get_by_id(sess, vm_id)
+            if not vm or not vm.vmx_path:
+                return False
+            if await self._is_vm_running_in_vmware(vm.vmx_path):
+                logger.info(
+                    "[orchestrator] Skipping deferred seed ISO cleanup for running VM %d; keeping pending.",
+                    vm_id,
+                )
+                return False
+            await self._cleanup_seed_iso_safe(record.seed_iso_path, sess, record, vmx_path=vm.vmx_path)
+            return not record.seed_cleanup_pending
+        finally:
+            if owns_db:
+                sess.close()
 
     async def _ensure_vm_running_post_install(
         self, vmx_path: str, vm_id: int, db: Session
@@ -812,10 +1013,28 @@ class InstallationOrchestrator:
         cred = CredentialRepository.get_by_vm_id(db, vm_id)
         port = cred.port if cred else 22
         mac = _get_vmx_mac_address(vm.vmx_path) if vm else None
+        net_mode = _get_vmx_network_mode(vm.vmx_path) if vm else None
 
         async def _poll_ip() -> tuple[str, int]:
             while True:
-                # 1. vmrun getGuestIPAddress
+                # 1. Explicit host_override
+                if cred and cred.host_override:
+                    validated = resolve_and_validate_host(cred.host_override)
+                    logger.info("[orchestrator] VM %d using credential host_override: %s", vm_id, validated)
+                    return validated, port
+
+                # 2. MAC correlation with VMware NAT/Host-only DHCP leases (never applicable to bridged LAN)
+                if mac and net_mode != "bridged":
+                    lease_ip = _lookup_ip_from_vmware_dhcp_leases(mac, min_start_utc=min_lease_utc)
+                    if lease_ip:
+                        try:
+                            validated = resolve_and_validate_host(lease_ip)
+                            logger.info("[orchestrator] VM %d guest IP from DHCP lease (%s): %s", vm_id, mac, validated)
+                            return validated, port
+                        except Exception as exc:
+                            logger.debug("[orchestrator] DHCP lease IP rejected (%s): %s", lease_ip, exc)
+
+                # 3. vmrun getGuestIPAddress (requires open-vm-tools running in guest)
                 if vm:
                     try:
                         ip = await self._driver.get_guest_ip(vm.vmx_path)
@@ -826,80 +1045,106 @@ class InstallationOrchestrator:
                     except Exception as exc:
                         logger.debug("[orchestrator] vmrun getGuestIPAddress failed: %s", exc)
 
-                # 2. Explicit host_override
-                if cred and cred.host_override:
-                    validated = resolve_and_validate_host(cred.host_override)
-                    logger.info("[orchestrator] VM %d using credential host_override: %s", vm_id, validated)
-                    return validated, port
-
-                # 3. MAC correlation with VMware DHCP leases
+                # 4. MAC correlation with ARP/neighbor table (bridged/NAT fallback)
                 if mac:
-                    lease_ip = _lookup_ip_from_vmware_dhcp_leases(mac, min_start_utc=min_lease_utc)
-                    if lease_ip:
+                    arp_ip = await _lookup_ip_from_arp_table(mac)
+                    if arp_ip:
                         try:
-                            validated = resolve_and_validate_host(lease_ip)
-                            logger.info("[orchestrator] VM %d guest IP from DHCP lease (%s): %s", vm_id, mac, validated)
+                            validated = resolve_and_validate_host(arp_ip)
+                            logger.info("[orchestrator] VM %d guest IP from ARP MAC match (%s): %s", vm_id, mac, validated)
                             return validated, port
                         except Exception as exc:
-                            logger.debug("[orchestrator] DHCP lease IP rejected (%s): %s", lease_ip, exc)
-
-                    # 4. MAC correlation with ARP table (only if no min_lease_utc filter or lease missing)
-                    if not min_lease_utc:
-                        arp_ip = await _lookup_ip_from_arp_table(mac)
-                        if arp_ip:
-                            try:
-                                validated = resolve_and_validate_host(arp_ip)
-                                logger.info("[orchestrator] VM %d guest IP from ARP (%s): %s", vm_id, mac, validated)
-                                return validated, port
-                            except Exception as exc:
-                                logger.debug("[orchestrator] ARP IP rejected (%s): %s", arp_ip, exc)
+                            logger.debug("[orchestrator] ARP IP rejected (%s): %s", arp_ip, exc)
 
                 await asyncio.sleep(poll_interval)
 
         try:
             return await asyncio.wait_for(_poll_ip(), timeout=effective_timeout)
         except asyncio.TimeoutError:
+            if net_mode == "bridged":
+                raise RuntimeError(
+                    f"VM {vm_id} (bridged): cannot determine guest IP address within {effective_timeout}s. "
+                    "Bridged LAN/Wi-Fi environments do not use VMware NAT DHCP leases and may lack ARP entries "
+                    "before VMware Tools starts; configure SSH host_override or verify LAN DHCP/open-vm-tools."
+                )
             raise RuntimeError(
                 f"VM {vm_id}: cannot determine guest IP address within {effective_timeout}s. "
                 "open-vm-tools not available, no DHCP lease/ARP match, and no host_override configured."
             )
 
     async def _verify_ssh_auth(
-        self, vm_id: int, host: str, port: int, db: Session
+        self,
+        vm_id: int,
+        host: str,
+        port: int,
+        db: Session,
+        max_attempts: int = 3,
+        retry_delay: float = 3.0,
     ) -> None:
         """
-        Attempt SSH authentication using stored encrypted credentials.
-        Raises RuntimeError on failure.
+        Attempt SSH authentication using stored encrypted credentials with bounded
+        connection retries. Distinguishes SSH connection/timeout failures from
+        authentication failures. Raises RuntimeError on failure.
         """
         from app.services.credential_service import CredentialService
         from app.providers.asyncssh_provider import AsyncSSHProvider
 
         cred_svc = CredentialService(db)
-        decrypted = cred_svc.get_decrypted_credentials(vm_id)
+        try:
+            decrypted = cred_svc.get_decrypted_credentials(vm_id)
+        except Exception as exc:
+            raise RuntimeError(
+                f"SSH credentials missing or unreadable for VM {vm_id}: {exc}"
+            ) from exc
 
         ssh_provider = AsyncSSHProvider()
-        try:
-            result = await ssh_provider.test_connection(
-                host=host,
-                port=port,
-                username=decrypted["username"],
-                auth_type=decrypted["auth_type"],
-                secret=decrypted["secret"],
-                passphrase=decrypted.get("passphrase"),
-                timeout=settings.SSH_CONNECT_TIMEOUT_SECONDS,
-            )
-            if not result.success:
-                raise RuntimeError(
-                    f"SSH auth failed for VM {vm_id}: {result.message}"
+        last_error: Optional[str] = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                result = await ssh_provider.test_connection(
+                    host=host,
+                    port=port,
+                    username=decrypted["username"],
+                    auth_type=decrypted["auth_type"],
+                    secret=decrypted["secret"],
+                    passphrase=decrypted.get("passphrase"),
+                    timeout=settings.SSH_CONNECT_TIMEOUT_SECONDS,
                 )
-            logger.info(
-                "[orchestrator] VM %d SSH auth verified in %.1f ms",
-                vm_id, result.latency_ms or 0
-            )
-        except RuntimeError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"SSH verification error for VM {vm_id}: {exc}") from exc
+                if result.success:
+                    logger.info(
+                        "[orchestrator] VM %d SSH auth verified in %.1f ms (attempt %d/%d)",
+                        vm_id, result.latency_ms or 0, attempt, max_attempts,
+                    )
+                    return
+
+                msg = result.message or "Unknown SSH error"
+                lower = msg.lower()
+                is_transient = any(
+                    tok in lower
+                    for tok in ("timed out", "timeout", "refused", "unreachable", "connection lost", "reset")
+                )
+                if not is_transient:
+                    raise RuntimeError(
+                        f"SSH authentication failed for VM {vm_id} ({decrypted['username']}@{host}:{port}): {msg}"
+                    )
+                last_error = f"SSH connection failed for VM {vm_id} ({host}:{port}): {msg}"
+            except RuntimeError:
+                raise
+            except asyncio.TimeoutError:
+                last_error = f"SSH connection timed out for VM {vm_id} ({host}:{port})"
+            except (OSError, ConnectionError) as exc:
+                last_error = f"SSH connection failed for VM {vm_id} ({host}:{port}): {exc}"
+            except Exception as exc:
+                raise RuntimeError(f"SSH verification error for VM {vm_id}: {exc}") from exc
+
+            if attempt < max_attempts:
+                logger.info(
+                    "[orchestrator] VM %d SSH attempt %d/%d failed (%s); retrying in %.1fs",
+                    vm_id, attempt, max_attempts, last_error, retry_delay,
+                )
+                await asyncio.sleep(retry_delay)
+
+        raise RuntimeError(last_error or f"SSH connection failed for VM {vm_id} ({host}:{port})")
 
     async def _verify_guest_marker(
         self, vm_id: int, host: str, port: int, db: Session
@@ -945,6 +1190,70 @@ class InstallationOrchestrator:
             raise
         except Exception as exc:
             raise RuntimeError(f"VM {vm_id}: failed to verify guest completion marker: {exc}") from exc
+
+    async def _verify_cloud_init_guest(
+        self,
+        vm_id: int,
+        host: str,
+        port: int,
+        db: Session,
+        record: VMInstallationRecord,
+    ) -> None:
+        """
+        Verify Golden Image cloud-init completion, hostname, regenerated machine-id,
+        regenerated SSH host keys, completion marker, and absence of builder user.
+        """
+        import asyncssh
+        from app.core.ssh_security import get_known_hosts_file_path
+        from app.services.credential_service import CredentialService
+
+        decrypted = CredentialService(db).get_decrypted_credentials(vm_id)
+        known_hosts_path = get_known_hosts_file_path()
+        connect_kwargs: dict = {
+            "host": host,
+            "port": port,
+            "username": decrypted["username"],
+            "known_hosts": str(known_hosts_path),
+            "connect_timeout": settings.SSH_CONNECT_TIMEOUT_SECONDS,
+        }
+        if decrypted["auth_type"] == SSHAuthType.PASSWORD:
+            connect_kwargs["password"] = decrypted["secret"]
+        else:
+            connect_kwargs["client_keys"] = [
+                asyncssh.import_private_key(decrypted["secret"], passphrase=decrypted.get("passphrase"))
+            ]
+
+        verify_cmd = (
+            "cloud-init status --wait >/dev/null 2>&1; "
+            "test -f /var/lib/vws-cloud-init-complete && "
+            "test ! -f /var/lib/vws-autoinstall-complete && "
+            "! id vwsbuilder >/dev/null 2>&1 && "
+            'echo "HOST=$(hostname)" && '
+            'echo "MID=$(cat /etc/machine-id)" && '
+            'echo "KEY=$(cat /etc/ssh/ssh_host_ed25519_key.pub)"'
+        )
+        try:
+            async with asyncssh.connect(**connect_kwargs) as conn:
+                res = await conn.run(verify_cmd, check=False)
+                if res.exit_status != 0:
+                    raise RuntimeError(
+                        f"VM {vm_id}: cloud-init verification failed (exit={res.exit_status}): {res.stderr or res.stdout}"
+                    )
+                kv = dict(line.split("=", 1) for line in (res.stdout or "").splitlines() if "=" in line)
+                if kv.get("HOST") != record.hostname:
+                    raise RuntimeError(
+                        f"VM {vm_id}: hostname mismatch (expected '{record.hostname}', got '{kv.get('HOST')}')"
+                    )
+                mid = kv.get("MID", "").strip()
+                if len(mid) != 32:
+                    raise RuntimeError(f"VM {vm_id}: invalid or empty /etc/machine-id ({mid!r})")
+                if not kv.get("KEY", "").strip():
+                    raise RuntimeError(f"VM {vm_id}: SSH host ed25519 public key was not regenerated")
+            logger.info("[orchestrator] VM %d cloud-init verification passed (hostname=%s)", vm_id, record.hostname)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"VM {vm_id}: failed to verify cloud-init initialization: {exc}") from exc
 
     async def _trust_host_key_safe(self, vm_id: int, host: str, db: Session) -> None:
         """Persist the guest host key to known_hosts using TerminalService's audited workflow."""

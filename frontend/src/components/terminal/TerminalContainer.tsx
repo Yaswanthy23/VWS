@@ -140,7 +140,7 @@ export const TerminalContainer: React.FC<TerminalContainerProps> = ({
         await apiClient.ssh.getCredentials(vmId);
         if (!mountedRef.current) return;
         setHasCredentials(true);
-      } catch (err: unknown) {
+      } catch {
         if (!mountedRef.current) return;
         setHasCredentials(false);
         setErrorMessage("SSH credentials must be configured before opening a terminal session.");

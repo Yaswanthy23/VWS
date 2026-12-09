@@ -60,7 +60,13 @@ def test_valid_user_data_generation_and_structure():
     assert ai["refresh-installer"] == {"update": False}
     assert ai["network"] == {
         "version": 2,
-        "ethernets": {"all-en": {"match": {"name": "en*"}, "dhcp4": True}},
+        "ethernets": {
+            "all-en": {
+                "match": {"name": "en*"},
+                "dhcp4": True,
+                "dhcp-identifier": "mac",
+            }
+        },
     }
     assert ai["proxy"] == ""
     assert ai["apt"]["fallback"] == "offline-install"
