@@ -762,34 +762,125 @@ class TestGoldenImageProvisioning:
             user_id="1",
         )
 
-        # 2. Auth failure fails fast (1 attempt)
+        # 2. Auth failure fails fast (1 attempt) with SSH_AUTHENTICATION_FAILED
         auth_fail_mock = AsyncMock(
             return_value=SSHTestConnectionResponse(
                 success=False, message="Authentication failed (Permission denied)", host="192.168.10.50", port=22
             )
         )
         monkeypatch.setattr("app.providers.asyncssh_provider.AsyncSSHProvider.test_connection", auth_fail_mock)
-        with pytest.raises(RuntimeError, match="SSH authentication failed"):
+        with pytest.raises(RuntimeError, match=r"\[SSH_AUTHENTICATION_FAILED\]"):
             await orch._verify_ssh_auth(res.vm.id, "192.168.10.50", 22, db, max_attempts=3, retry_delay=0.01)
         assert auth_fail_mock.await_count == 1
 
-        # 3. Connection timeout retries boundedly (3 attempts) and reports connection failure
+        # 3. Host key mismatch fails fast with SSH_HOST_KEY_MISMATCH
+        hostkey_mock = AsyncMock(
+            return_value=SSHTestConnectionResponse(
+                success=False, message="Host key is not verifiable in known_hosts", host="192.168.10.50", port=22
+            )
+        )
+        monkeypatch.setattr("app.providers.asyncssh_provider.AsyncSSHProvider.test_connection", hostkey_mock)
+        with pytest.raises(RuntimeError, match=r"\[SSH_HOST_KEY_MISMATCH\]"):
+            await orch._verify_ssh_auth(res.vm.id, "192.168.10.50", 22, db, max_attempts=3, retry_delay=0.01)
+        assert hostkey_mock.await_count == 1
+
+        # 4. Connection timeout retries boundedly (3 attempts) and reports SSH_PORT_UNREACHABLE
         timeout_mock = AsyncMock(
             return_value=SSHTestConnectionResponse(
                 success=False, message="SSH connection timed out after 10s", host="192.168.10.50", port=22
             )
         )
         monkeypatch.setattr("app.providers.asyncssh_provider.AsyncSSHProvider.test_connection", timeout_mock)
-        with pytest.raises(RuntimeError, match="SSH connection failed"):
+        with pytest.raises(RuntimeError, match=r"\[SSH_PORT_UNREACHABLE\]"):
             await orch._verify_ssh_auth(res.vm.id, "192.168.10.50", 22, db, max_attempts=3, retry_delay=0.01)
         assert timeout_mock.await_count == 3
 
-        # 4. _wait_for_guest_ssh_port surfaces IP discovery failure when IP was never resolved
+        # 5. _wait_for_guest_ssh_port surfaces BRIDGED_GUEST_IP_UNAVAILABLE when IP was never resolved
+        from app.services.installation_orchestrator import ProvisioningDiagnosticError
         monkeypatch.setattr(
             orch,
             "_resolve_guest_host",
-            AsyncMock(side_effect=RuntimeError("VM 2 (bridged): cannot determine guest IP address within 1s.")),
+            AsyncMock(
+                side_effect=ProvisioningDiagnosticError(
+                    "BRIDGED_GUEST_IP_UNAVAILABLE",
+                    "VM 2 (bridged): cannot determine guest IP address within 1s.",
+                )
+            ),
         )
-        with pytest.raises(RuntimeError, match="cannot determine guest IP address"):
+        with pytest.raises(RuntimeError, match=r"\[BRIDGED_GUEST_IP_UNAVAILABLE\]"):
             await orch._wait_for_guest_ssh_port(res.vm.id, db, timeout=0.05, poll_interval=0.01)
+
+        # 6. _wait_for_guest_ssh_port reports SSH_PORT_UNREACHABLE when IP resolved but port 22 closed
+        monkeypatch.setattr(orch, "_resolve_guest_host", AsyncMock(return_value=("192.168.10.50", 22)))
+        monkeypatch.setattr("asyncio.open_connection", AsyncMock(side_effect=ConnectionRefusedError("refused")))
+        with pytest.raises(RuntimeError, match=r"\[SSH_PORT_UNREACHABLE\]"):
+            await orch._wait_for_guest_ssh_port(res.vm.id, db, timeout=0.05, poll_interval=0.01)
+
+        # 7. _verify_cloud_init_guest reports CLOUD_INIT_TIMEOUT on timeout
+        monkeypatch.setattr("asyncssh.connect", MagicMock(side_effect=TimeoutError("timed out")))
+        inst = db.query(VMInstallationRecord).filter_by(vm_id=res.vm.id).first()
+        with pytest.raises(RuntimeError, match=r"\[CLOUD_INIT_TIMEOUT\]"):
+            await orch._verify_cloud_init_guest(res.vm.id, "192.168.10.50", 22, db, inst)
+        db.close()
+
+    @pytest.mark.asyncio
+    async def test_network_modes_preserved_and_bridged_vs_nat_ip_discovery_diagnostics(self, tmp_path, monkeypatch):
+        from app.services.installation_orchestrator import (
+            InstallationOrchestrator,
+            _get_vmx_mac_address,
+            _get_vmx_network_mode,
+        )
+
+        TestSession, db, vm_root, _, _, img = _setup_env(tmp_path, monkeypatch)
+        driver = _make_mock_driver()
+        driver.get_guest_ip = AsyncMock(return_value=None)
+        svc = VMProvisioningService(driver=driver)
+        orch = InstallationOrchestrator(driver=driver)
+
+        for mode in (NetworkMode.BRIDGED, NetworkMode.NAT, NetworkMode.HOSTONLY):
+            res = await svc.provision_vm(
+                db=db,
+                req=ProvisionVMRequest(
+                    name=f"net-{mode.value}-vm",
+                    guest_os="ubuntu-64",
+                    storage_directory=str(vm_root),
+                    cpus=2,
+                    memory_mb=2048,
+                    disk_gb=20,
+                    network_mode=mode,
+                    source_image_id=img.id,
+                    start_after_creation=False,
+                    cloud_init=CloudInitProvisionConfig(
+                        hostname=f"net-{mode.value}",
+                        username="ubuntu",
+                        password="StrongPassword123!",
+                    ),
+                ),
+                user_id="1",
+            )
+            assert _get_vmx_network_mode(res.vm.vmx_path) == mode.value
+            # Inject a generated MAC into VMX to verify MAC extraction & mode-specific timeout classification
+            vmx_p = Path(res.vm.vmx_path)
+            vmx_p.write_text(
+                vmx_p.read_text(encoding="utf-8") + '\nethernet0.generatedAddress = "00:0c:29:aa:bb:cc"\n',
+                encoding="utf-8",
+            )
+            assert _get_vmx_mac_address(res.vm.vmx_path) == "00:0c:29:aa:bb:cc"
+
+            monkeypatch.setattr(
+                "app.services.installation_orchestrator._lookup_ip_from_vmware_dhcp_leases",
+                lambda *a, **kw: None,
+            )
+            monkeypatch.setattr(
+                "app.services.installation_orchestrator._lookup_ip_from_arp_table",
+                AsyncMock(return_value=None),
+            )
+
+            expected_code = (
+                r"\[BRIDGED_GUEST_IP_UNAVAILABLE\]"
+                if mode == NetworkMode.BRIDGED
+                else r"\[GUEST_IP_DISCOVERY_TIMEOUT\]"
+            )
+            with pytest.raises(RuntimeError, match=expected_code):
+                await orch._resolve_guest_host(res.vm.id, db, timeout=0.05, poll_interval=0.01)
         db.close()

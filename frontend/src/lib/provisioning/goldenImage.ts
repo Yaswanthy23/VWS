@@ -225,3 +225,63 @@ export function buildProvisionVMRequest(
       : {}),
   };
 }
+
+export interface InstallationDiagnosticDisplay {
+  code: string | null;
+  title: string;
+  message: string;
+  hint: string | null;
+}
+
+const DIAGNOSTIC_META: Record<string, { title: string; hint: string }> = {
+  BRIDGED_GUEST_IP_UNAVAILABLE: {
+    title: "Bridged Guest IP Unavailable",
+    hint: "On Wi-Fi adapters, router/AP MAC filtering can block bridged DHCP/ARP before VMware Tools starts. Use NAT for automated provisioning, connect via wired Ethernet, or set a guest IP override in SSH Credentials.",
+  },
+  GUEST_IP_DISCOVERY_TIMEOUT: {
+    title: "Guest IP Discovery Timeout",
+    hint: "VWS could not discover an IPv4 address via DHCP leases, VMware Tools, or ARP. Verify the guest booted cleanly and VMware DHCP/Tools are active.",
+  },
+  SSH_PORT_UNREACHABLE: {
+    title: "SSH Port Unreachable",
+    hint: "The guest IP was discovered, but TCP port 22 did not accept connections. Verify openssh-server is running and no firewall is blocking port 22.",
+  },
+  SSH_AUTHENTICATION_FAILED: {
+    title: "SSH Authentication Failed",
+    hint: "Verify the guest username, SSH keypair, or password settings match the cloud-init/autoinstall configuration.",
+  },
+  SSH_HOST_KEY_MISMATCH: {
+    title: "SSH Host Key Mismatch",
+    hint: "The guest SSH host key did not match known_hosts. Inspect the host key fingerprint on the VM details page before trusting it.",
+  },
+  CLOUD_INIT_TIMEOUT: {
+    title: "Cloud-Init Readiness Timeout",
+    hint: "SSH connected, but cloud-init did not complete in time. Check /var/log/cloud-init.log inside the guest console.",
+  },
+};
+
+/**
+ * Parse structured backend failure codes ([CODE] message) into actionable UI diagnostics.
+ */
+export function formatInstallationDiagnostic(
+  errorMessage: string
+): InstallationDiagnosticDisplay {
+  const match = errorMessage.match(/^\[([A-Z0-9_]+)\]\s*(.+)$/);
+  if (match) {
+    const code = match[1];
+    const message = match[2];
+    const meta = DIAGNOSTIC_META[code];
+    return {
+      code,
+      title: meta?.title ?? code.replace(/_/g, " "),
+      message,
+      hint: meta?.hint ?? null,
+    };
+  }
+  return {
+    code: null,
+    title: "Provisioning Failed",
+    message: errorMessage,
+    hint: null,
+  };
+}

@@ -12,6 +12,7 @@ import {
   ChevronRight,
 } from "lucide-react";
 import { apiClient, ApiError } from "@/lib/api/client";
+import { formatInstallationDiagnostic } from "@/lib/provisioning/goldenImage";
 import type { VMInstallationDetailResponse, InstallationStatus } from "@/types/api";
 
 // ─── Status badge config ───────────────────────────────────────────────────
@@ -275,12 +276,28 @@ export function InstallationProgressPanel({ vmId }: InstallationProgressPanelPro
               {/* Error message & retry */}
               {data.status === "FAILED" && (
                 <div className="space-y-2">
-                  {data.error_message && (
-                    <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded px-3 py-2">
-                      <span className="font-semibold">Error: </span>
-                      {data.error_message}
-                    </div>
-                  )}
+                  {data.error_message && (() => {
+                    const diag = formatInstallationDiagnostic(data.error_message);
+                    return (
+                      <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded px-3 py-2.5 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-rose-900">{diag.title}</span>
+                          {diag.code && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
+                              {diag.code}
+                            </span>
+                          )}
+                        </div>
+                        <div>{diag.message}</div>
+                        {diag.hint && (
+                          <div className="text-[11px] text-rose-800 bg-white/70 border border-rose-200/70 rounded px-2 py-1.5">
+                            <span className="font-semibold">Next step: </span>
+                            {diag.hint}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                   <button
                     onClick={async () => {
                       setRetrying(true);

@@ -5,6 +5,7 @@ import { InMemoryAuthProvider, setAuthProvider, hasPermission } from "@/lib/auth
 import {
   buildProvisionVMRequest,
   filterAvailableGoldenImages,
+  formatInstallationDiagnostic,
   selectDefaultGoldenImage,
   validateCloudInitForm,
   validateGoldenImageDiskGb,
@@ -509,5 +510,19 @@ describe("Golden Image Provisioning Integration (P6.4-C)", () => {
     assert.equal(payload.iso_path, "C:\\isos\\ubuntu-24.04.4-live-server-amd64.iso");
     assert.equal(payload.autoinstall?.enabled, true);
     assert.equal(payload.autoinstall?.hostname, "iso-vm-01");
+  });
+
+  it("parses structured backend failure codes into actionable UI diagnostics", () => {
+    const bridged = formatInstallationDiagnostic(
+      "[BRIDGED_GUEST_IP_UNAVAILABLE] VM 2 (bridged, MAC 00:0c:29:a5:e6:71): cannot determine guest IP address within 300s."
+    );
+    assert.equal(bridged.code, "BRIDGED_GUEST_IP_UNAVAILABLE");
+    assert.equal(bridged.title, "Bridged Guest IP Unavailable");
+    assert.match(bridged.hint || "", /Wi-Fi/);
+
+    const fallback = formatInstallationDiagnostic("Legacy failure message");
+    assert.equal(fallback.code, null);
+    assert.equal(fallback.title, "Provisioning Failed");
+    assert.equal(fallback.message, "Legacy failure message");
   });
 });

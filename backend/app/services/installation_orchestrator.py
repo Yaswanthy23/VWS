@@ -39,6 +39,15 @@ if TYPE_CHECKING:
     from app.drivers.base import BaseHypervisorDriver
 
 
+class ProvisioningDiagnosticError(RuntimeError):
+    """Structured provisioning/verification error with a machine-readable failure code."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(f"[{code}] {message}")
+
+
 # ---------------------------------------------------------------------------
 # Valid state-machine transitions
 # ---------------------------------------------------------------------------
@@ -739,11 +748,13 @@ class InstallationOrchestrator:
         avoiding stale DHCP leases from the installer phase.
         """
         effective_timeout = timeout if timeout is not None else settings.AUTOINSTALL_VERIFY_TIMEOUT_SECONDS
-        last_resolve_error: Optional[str] = None
+        last_resolve_exc: Optional[RuntimeError] = None
+        last_host: Optional[str] = None
+        last_port: int = 22
         ip_resolved = False
 
         async def _poll() -> tuple[str, int]:
-            nonlocal last_resolve_error, ip_resolved
+            nonlocal last_resolve_exc, last_host, last_port, ip_resolved
             while True:
                 try:
                     host, port = await self._resolve_guest_host(
@@ -753,7 +764,9 @@ class InstallationOrchestrator:
                         min_lease_utc=min_lease_utc,
                     )
                     ip_resolved = True
-                    last_resolve_error = None
+                    last_host = host
+                    last_port = port
+                    last_resolve_exc = None
                     try:
                         _, writer = await asyncio.wait_for(
                             asyncio.open_connection(host, port),
@@ -769,16 +782,18 @@ class InstallationOrchestrator:
                         pass
                 except RuntimeError as exc:
                     # IP not yet available in this iteration; preserve reason and keep polling
-                    last_resolve_error = str(exc)
+                    last_resolve_exc = exc
                 await asyncio.sleep(poll_interval)
 
         try:
             return await asyncio.wait_for(_poll(), timeout=effective_timeout)
         except asyncio.TimeoutError:
-            if not ip_resolved and last_resolve_error:
-                raise RuntimeError(last_resolve_error)
-            raise RuntimeError(
-                f"VM {vm_id}: guest SSH port not reachable within {effective_timeout}s"
+            if not ip_resolved and last_resolve_exc is not None:
+                raise last_resolve_exc
+            raise ProvisioningDiagnosticError(
+                "SSH_PORT_UNREACHABLE",
+                f"VM {vm_id}: guest IP {last_host or 'unknown'} discovered, but SSH TCP port {last_port} "
+                f"was not reachable within {effective_timeout}s.",
             )
 
     async def _update_vmx_post_install(self, vmx_path: str) -> None:
@@ -1062,14 +1077,18 @@ class InstallationOrchestrator:
             return await asyncio.wait_for(_poll_ip(), timeout=effective_timeout)
         except asyncio.TimeoutError:
             if net_mode == "bridged":
-                raise RuntimeError(
-                    f"VM {vm_id} (bridged): cannot determine guest IP address within {effective_timeout}s. "
-                    "Bridged LAN/Wi-Fi environments do not use VMware NAT DHCP leases and may lack ARP entries "
-                    "before VMware Tools starts; configure SSH host_override or verify LAN DHCP/open-vm-tools."
+                raise ProvisioningDiagnosticError(
+                    "BRIDGED_GUEST_IP_UNAVAILABLE",
+                    f"VM {vm_id} (bridged, MAC {mac or 'unknown'}): cannot determine guest IP address within "
+                    f"{effective_timeout}s (VMware Tools and host ARP returned no IPv4 entry). "
+                    "Bridged LAN/Wi-Fi environments do not use VMware NAT DHCP leases and router/AP MAC filtering "
+                    "on Wi-Fi adapters may block bridged DHCP/ARP; use NAT for automated provisioning, "
+                    "connect via wired Ethernet, or configure SSH host_override.",
                 )
-            raise RuntimeError(
-                f"VM {vm_id}: cannot determine guest IP address within {effective_timeout}s. "
-                "open-vm-tools not available, no DHCP lease/ARP match, and no host_override configured."
+            raise ProvisioningDiagnosticError(
+                "GUEST_IP_DISCOVERY_TIMEOUT",
+                f"VM {vm_id} ({net_mode or 'unknown'}, MAC {mac or 'unknown'}): cannot determine guest IP address "
+                f"within {effective_timeout}s (DHCP lease, VMware Tools, and ARP returned no valid IPv4).",
             )
 
     async def _verify_ssh_auth(
@@ -1093,8 +1112,9 @@ class InstallationOrchestrator:
         try:
             decrypted = cred_svc.get_decrypted_credentials(vm_id)
         except Exception as exc:
-            raise RuntimeError(
-                f"SSH credentials missing or unreadable for VM {vm_id}: {exc}"
+            raise ProvisioningDiagnosticError(
+                "SSH_AUTHENTICATION_FAILED",
+                f"SSH credentials missing or unreadable for VM {vm_id}: {exc}",
             ) from exc
 
         ssh_provider = AsyncSSHProvider()
@@ -1119,13 +1139,19 @@ class InstallationOrchestrator:
 
                 msg = result.message or "Unknown SSH error"
                 lower = msg.lower()
+                if any(tok in lower for tok in ("host key", "known_hosts", "not verifiable", "key mismatch")):
+                    raise ProvisioningDiagnosticError(
+                        "SSH_HOST_KEY_MISMATCH",
+                        f"SSH host key verification failed for VM {vm_id} ({host}:{port}): {msg}",
+                    )
                 is_transient = any(
                     tok in lower
                     for tok in ("timed out", "timeout", "refused", "unreachable", "connection lost", "reset")
                 )
                 if not is_transient:
-                    raise RuntimeError(
-                        f"SSH authentication failed for VM {vm_id} ({decrypted['username']}@{host}:{port}): {msg}"
+                    raise ProvisioningDiagnosticError(
+                        "SSH_AUTHENTICATION_FAILED",
+                        f"SSH authentication failed for VM {vm_id} ({decrypted['username']}@{host}:{port}): {msg}",
                     )
                 last_error = f"SSH connection failed for VM {vm_id} ({host}:{port}): {msg}"
             except RuntimeError:
@@ -1135,7 +1161,10 @@ class InstallationOrchestrator:
             except (OSError, ConnectionError) as exc:
                 last_error = f"SSH connection failed for VM {vm_id} ({host}:{port}): {exc}"
             except Exception as exc:
-                raise RuntimeError(f"SSH verification error for VM {vm_id}: {exc}") from exc
+                raise ProvisioningDiagnosticError(
+                    "SSH_AUTHENTICATION_FAILED",
+                    f"SSH verification error for VM {vm_id}: {exc}",
+                ) from exc
 
             if attempt < max_attempts:
                 logger.info(
@@ -1144,7 +1173,10 @@ class InstallationOrchestrator:
                 )
                 await asyncio.sleep(retry_delay)
 
-        raise RuntimeError(last_error or f"SSH connection failed for VM {vm_id} ({host}:{port})")
+        raise ProvisioningDiagnosticError(
+            "SSH_PORT_UNREACHABLE",
+            last_error or f"SSH connection failed for VM {vm_id} ({host}:{port})",
+        )
 
     async def _verify_guest_marker(
         self, vm_id: int, host: str, port: int, db: Session
@@ -1252,7 +1284,17 @@ class InstallationOrchestrator:
             logger.info("[orchestrator] VM %d cloud-init verification passed (hostname=%s)", vm_id, record.hostname)
         except RuntimeError:
             raise
+        except asyncio.TimeoutError as exc:
+            raise ProvisioningDiagnosticError(
+                "CLOUD_INIT_TIMEOUT",
+                f"VM {vm_id}: cloud-init readiness verification timed out on {host}:{port}.",
+            ) from exc
         except Exception as exc:
+            if "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
+                raise ProvisioningDiagnosticError(
+                    "CLOUD_INIT_TIMEOUT",
+                    f"VM {vm_id}: cloud-init readiness verification timed out on {host}:{port}: {exc}",
+                ) from exc
             raise RuntimeError(f"VM {vm_id}: failed to verify cloud-init initialization: {exc}") from exc
 
     async def _trust_host_key_safe(self, vm_id: int, host: str, db: Session) -> None:
