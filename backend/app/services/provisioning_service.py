@@ -42,6 +42,7 @@ from app.models.domain import (
     VMInstallationSummary,
     VMResponse,
     VMStatus,
+    VMOwnershipStatus,
 )
 from app.models.orm import VMInstallationRecord, VMRecord
 from app.repositories.audit_repo import AuditRepository
@@ -161,6 +162,7 @@ class VMProvisioningService:
         """
         seen: set[Path] = set()
         isos: List[ISOFileInfo] = []
+        cache_dir_resolved = settings.AUTOINSTALL_ISO_CACHE_DIR.resolve()
 
         for iso_dir in settings.ALLOWED_ISO_DIRECTORIES:
             try:
@@ -172,6 +174,12 @@ class VMProvisioningService:
                     try:
                         resolved_file = candidate.resolve()
                         if resolved_file in seen or not resolved_file.is_file():
+                            continue
+                        if (
+                            resolved_file.parent == cache_dir_resolved
+                            or cache_dir_resolved in resolved_file.parents
+                            or "-autoinstall-" in resolved_file.stem.lower()
+                        ):
                             continue
                         if not is_path_within_allowed(resolved_file, settings.ALLOWED_ISO_DIRECTORIES):
                             continue
@@ -560,6 +568,7 @@ class VMProvisioningService:
                 memory_mb=req.memory_mb,
                 guest_os=clean_os,
                 source_image_id=src_img.id if (image_mode and src_img is not None) else None,
+                ownership_status=VMOwnershipStatus.VWS_MANAGED.value,
             )
             db.add(new_vm)
             db.flush()

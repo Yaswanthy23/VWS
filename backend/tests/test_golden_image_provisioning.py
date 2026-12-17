@@ -875,6 +875,10 @@ class TestGoldenImageProvisioning:
                 "app.services.installation_orchestrator._lookup_ip_from_arp_table",
                 AsyncMock(return_value=None),
             )
+            monkeypatch.setattr(
+                "app.services.installation_orchestrator._populate_bridged_arp_cache",
+                AsyncMock(),
+            )
 
             expected_code = (
                 r"\[BRIDGED_GUEST_IP_UNAVAILABLE\]"
@@ -883,4 +887,15 @@ class TestGoldenImageProvisioning:
             )
             with pytest.raises(RuntimeError, match=expected_code):
                 await orch._resolve_guest_host(res.vm.id, db, timeout=0.05, poll_interval=0.01)
+
+            # Verify Bridged mode populates ARP cache and succeeds when MAC appears after sweep
+            if mode == NetworkMode.BRIDGED:
+                arp_seq = AsyncMock(side_effect=[None, "10.12.61.153"])
+                sweep_mock = AsyncMock()
+                monkeypatch.setattr("app.services.installation_orchestrator._lookup_ip_from_arp_table", arp_seq)
+                monkeypatch.setattr("app.services.installation_orchestrator._populate_bridged_arp_cache", sweep_mock)
+                found_ip, found_port = await orch._resolve_guest_host(res.vm.id, db, timeout=1.0, poll_interval=0.01)
+                assert found_ip == "10.12.61.153"
+                assert found_port == 22
+                sweep_mock.assert_awaited_once()
         db.close()

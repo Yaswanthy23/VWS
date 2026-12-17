@@ -107,6 +107,18 @@ class AutoinstallBootISOPreparer:
             )
         if not resolved.exists() or not resolved.is_file():
             raise ValidationError(f"Source ISO file does not exist: {resolved}")
+        if "-autoinstall-" in resolved.stem.lower():
+            raise ValidationError(
+                f"Source ISO '{resolved.name}' is already an autoinstall cache ISO; select the original base ISO."
+            )
+        try:
+            cache_dir = self._get_cache_dir()
+            if resolved == cache_dir or cache_dir in resolved.parents:
+                raise ValidationError(
+                    f"Source ISO '{resolved.name}' resides inside the autoinstall cache directory and cannot be re-cached."
+                )
+        except (PathNotAllowedError, SecurityValidationError):
+            pass
         return resolved
 
     @staticmethod

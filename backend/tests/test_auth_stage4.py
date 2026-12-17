@@ -35,7 +35,7 @@ class MockSSHProvider(BaseSSHProvider):
 def registered_vm(test_db_session, sample_storage):
     """Registers a sample VM in the test database."""
     vmx_path = str((sample_storage / "Ubuntu22" / "Ubuntu22.vmx").resolve())
-    vm = VMRecord(name="Auth-Test-VM", vmx_path=vmx_path, status="stopped")
+    vm = VMRecord(name="Auth-Test-VM", vmx_path=vmx_path, status="stopped", ownership_status="VWS_MANAGED")
     test_db_session.add(vm)
     test_db_session.commit()
     test_db_session.refresh(vm)
@@ -209,6 +209,14 @@ def test_admin_permissions(client, admin_auth, registered_vm, sample_storage):
     reg_resp = client.post("/api/v1/vms/register", json={"vmx_path": str(new_vmx), "name": "Admin-Debian"}, headers=headers)
     assert reg_resp.status_code == 201
     new_id = reg_resp.json()["id"]
+
+    # Reclassify to VWS_MANAGED before unregistering
+    own_resp = client.patch(
+        f"/api/v1/vms/{new_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Admin test"},
+        headers=headers,
+    )
+    assert own_resp.status_code == 200
 
     # Unregister VM
     del_resp = client.delete(f"/api/v1/vms/{new_id}", headers=headers)

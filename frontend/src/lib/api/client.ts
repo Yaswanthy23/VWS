@@ -30,9 +30,12 @@ import type {
   VMCredentialResponse,
   VMResponse,
   HostResourceInfoResponse,
+  HostInventoryResponse,
   ProvisionVMRequest,
   ProvisionVMResponse,
+  ReadinessReportResponse,
   UpdateVMHardwareRequest,
+  VMOwnershipUpdateRequest,
   VMInstallationDetailResponse,
 } from "../../types/api";
 
@@ -77,23 +80,52 @@ export class ApiClient {
   }
 
   public get baseUrl(): string {
-    if (this._configuredBaseUrl) return this._configuredBaseUrl.replace(/\/+$/, "");
-    if (typeof window !== "undefined" && window.location?.hostname && window.location.hostname !== "localhost") {
-      const proto = window.location.protocol || "http:";
-      return `${proto}//${window.location.hostname}:8000`;
+    if (this._configuredBaseUrl !== undefined) {
+      return this._configuredBaseUrl.replace(/\/+$/, "");
     }
-    const envUrl = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
-    return envUrl.replace(/\/+$/, "");
+    const envUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
+    const isBrowser = typeof window !== "undefined" && Boolean(window.location?.hostname);
+    const host = isBrowser ? window.location.hostname : "";
+    const isLoopbackBrowser = host === "localhost" || host === "127.0.0.1" || host === "::1";
+    const isLoopbackEnv = Boolean(envUrl && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(envUrl));
+
+    if (envUrl && !(isBrowser && !isLoopbackBrowser && isLoopbackEnv)) {
+      if (envUrl === "/" || envUrl.toLowerCase() === "same-origin") {
+        return "";
+      }
+      return envUrl.replace(/\/+$/, "");
+    }
+    if (isBrowser) {
+      const proto = window.location.protocol || "http:";
+      if (window.location.port === "3000") {
+        return `${proto}//${host}:8000`;
+      }
+      return window.location.origin.replace(/\/+$/, "");
+    }
+    return "http://127.0.0.1:8000";
   }
 
   public get wsBaseUrl(): string {
-    if (this._configuredWsBaseUrl) return this._configuredWsBaseUrl.replace(/\/+$/, "");
-    if (typeof window !== "undefined" && window.location?.hostname && window.location.hostname !== "localhost") {
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      return `${proto}//${window.location.hostname}:8000`;
+    if (this._configuredWsBaseUrl !== undefined) {
+      return this._configuredWsBaseUrl.replace(/\/+$/, "");
     }
-    const envUrl = process.env.NEXT_PUBLIC_WS_URL || this.baseUrl.replace(/^http/, "ws");
-    return envUrl.replace(/\/+$/, "");
+    const envWsUrl = process.env.NEXT_PUBLIC_WS_URL?.trim();
+    const isBrowser = typeof window !== "undefined" && Boolean(window.location?.hostname);
+    const host = isBrowser ? window.location.hostname : "";
+    const isLoopbackBrowser = host === "localhost" || host === "127.0.0.1" || host === "::1";
+    const isLoopbackWsEnv = Boolean(envWsUrl && /^wss?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(envWsUrl));
+
+    if (envWsUrl && !(isBrowser && !isLoopbackBrowser && isLoopbackWsEnv)) {
+      return envWsUrl.replace(/\/+$/, "");
+    }
+    const resolvedBase = this.baseUrl;
+    if (resolvedBase) {
+      return resolvedBase.replace(/^http/, "ws");
+    }
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return window.location.origin.replace(/^http/, "ws").replace(/\/+$/, "");
+    }
+    return "ws://127.0.0.1:8000";
   }
 
   private async request<T>(
@@ -368,6 +400,19 @@ export class ApiClient {
         { method: "DELETE" }
       );
     },
+
+    updateOwnership: async (
+      vmId: number,
+      payload: VMOwnershipUpdateRequest
+    ): Promise<VMResponse> => {
+      return this.request<VMResponse>(
+        `/api/v1/vms/${encodeURIComponent(vmId)}/ownership`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        }
+      );
+    },
   };
 
   // ==========================================
@@ -491,6 +536,23 @@ export class ApiClient {
         `/api/v1/images/${encodeURIComponent(imageId)}`,
         { method: "GET" }
       );
+    },
+  };
+
+  // ==========================================
+  // System Host Discovery & Readiness (P7.2)
+  // ==========================================
+  public readonly system = {
+    getHostInventory: async (): Promise<HostInventoryResponse> => {
+      return this.request<HostInventoryResponse>("/api/v1/system/host-inventory", {
+        method: "GET",
+      });
+    },
+
+    getReadiness: async (): Promise<ReadinessReportResponse> => {
+      return this.request<ReadinessReportResponse>("/api/v1/system/readiness", {
+        method: "GET",
+      });
     },
   };
 

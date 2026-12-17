@@ -11,6 +11,14 @@ class VMStatus(str, Enum):
     UNKNOWN = "unknown"
 
 
+class VMInventoryStatus(str, Enum):
+    AVAILABLE = "available"
+    VMX_MISSING = "vmx_missing"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    PERMISSION_DENIED = "permission_denied"
+    HYPERVISOR_UNAVAILABLE = "hypervisor_unavailable"
+
+
 class VMAction(str, Enum):
     START = "start"
     STOP = "stop"
@@ -85,6 +93,17 @@ class SuspendVMRequest(BaseModel):
     mode: PowerMode = Field(default=PowerMode.SOFT, description="'soft' or 'hard' suspend")
 
 
+class VMOwnershipStatus(str, Enum):
+    PROTECTED_EXTERNAL = "PROTECTED_EXTERNAL"
+    VWS_MANAGED = "VWS_MANAGED"
+    UNCLASSIFIED = "UNCLASSIFIED"
+
+
+class VMOwnershipUpdateRequest(BaseModel):
+    ownership_status: VMOwnershipStatus
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+
 class VMResponse(BaseModel):
     id: int
     name: str
@@ -97,6 +116,9 @@ class VMResponse(BaseModel):
     disk_physical_bytes: Optional[int] = None
     guest_os: str
     source_image_id: Optional[int] = None
+    ownership_status: VMOwnershipStatus = VMOwnershipStatus.UNCLASSIFIED
+    inventory_status: VMInventoryStatus = VMInventoryStatus.AVAILABLE
+    inventory_detail: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -119,6 +141,7 @@ class DiscoveredVM(BaseModel):
     status: VMStatus
     is_registered: bool
     registered_vm_id: Optional[int] = None
+    ownership_status: VMOwnershipStatus = VMOwnershipStatus.UNCLASSIFIED
 
 
 class DiscoveryResponse(BaseModel):
@@ -473,5 +496,82 @@ class MachineImageBuildResponse(BaseModel):
 class MachineImageBuildListResponse(BaseModel):
     total: int
     builds: List[MachineImageBuildResponse]
+
+
+# ---------------------------------------------------------------------------
+# P7.2: Host Discovery & Deployment Readiness Models
+# ---------------------------------------------------------------------------
+
+class StorageVolumeInfo(BaseModel):
+    mount: str
+    filesystem: Optional[str] = None
+    total_gb: float
+    free_gb: float
+    used_percent: float
+
+
+class VMwareServiceInfo(BaseModel):
+    name: str
+    display_name: str
+    status: str  # "RUNNING" | "STOPPED" | "NOT_INSTALLED" | "UNKNOWN"
+
+
+class VMwareInstallInfo(BaseModel):
+    installed: bool
+    install_dir: Optional[str] = None
+    version: Optional[str] = None
+    vmrun_path: Optional[str] = None
+    vdiskmanager_path: Optional[str] = None
+    services: List[VMwareServiceInfo] = Field(default_factory=list)
+
+
+class NetworkAdapterInfo(BaseModel):
+    name: str
+    description: str = ""
+    adapter_type: str  # "ethernet" | "wifi" | "vmware_vmnet" | "virtual" | "other"
+    status: str  # "UP" | "DOWN" | "UNKNOWN"
+    is_vmware_vmnet: bool = False
+    ipv4_addresses: List[str] = Field(default_factory=list)
+
+
+class HostInventoryResponse(BaseModel):
+    os_name: str
+    os_version: str
+    os_edition: Optional[str] = None
+    architecture: str
+    hostname: str
+    cpu_model: Optional[str] = None
+    cpu_physical_cores: Optional[int] = None
+    cpu_logical_processors: int
+    cpu_utilization_percent: Optional[float] = None
+    memory_total_mb: int
+    memory_available_mb: int
+    memory_utilization_percent: float
+    storage_volumes: List[StorageVolumeInfo] = Field(default_factory=list)
+    vmware: VMwareInstallInfo
+    network_adapters: List[NetworkAdapterInfo] = Field(default_factory=list)
+    collected_at: datetime
+
+
+class ReadinessStatus(str, Enum):
+    PASS = "PASS"
+    WARN = "WARN"
+    FAIL = "FAIL"
+
+
+class ReadinessCheckItem(BaseModel):
+    id: str
+    status: ReadinessStatus
+    message: str
+    remediation: Optional[str] = None
+    blocks_operations: bool = False
+
+
+class ReadinessReportResponse(BaseModel):
+    overall_status: ReadinessStatus
+    can_run_vm_operations: bool
+    checks: List[ReadinessCheckItem] = Field(default_factory=list)
+    checked_at: datetime
+
 
 

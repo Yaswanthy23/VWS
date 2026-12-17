@@ -18,11 +18,15 @@ HOSTNAME_REGEX = re.compile(
 
 
 def get_known_hosts_file_path() -> Path:
-    """Returns the absolute path to the known_hosts file, creating parent directories if needed."""
+    """Returns the absolute path to the known_hosts file using deterministic APP_DATA_DIR, creating parent dirs if needed."""
     path = settings.SSH_KNOWN_HOSTS_FILE
     if not path.is_absolute():
-        backend_dir = Path(__file__).resolve().parent.parent.parent
-        path = backend_dir / path
+        if path.parts and path.parts[0].lower() == "data":
+            rel_parts = path.parts[1:]
+            path = settings.APP_DATA_DIR.joinpath(*rel_parts) if rel_parts else settings.APP_DATA_DIR
+        else:
+            path = settings.APP_DATA_DIR / path
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         path.touch(mode=0o600)

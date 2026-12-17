@@ -77,6 +77,7 @@ def vm_record(in_memory_db: Session, vm_files) -> VMRecord:
         cpus=2,
         memory_mb=2048,
         guest_os="ubuntu-64",
+        ownership_status="VWS_MANAGED",
     )
     in_memory_db.add(vm)
     in_memory_db.commit()

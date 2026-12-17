@@ -7,6 +7,7 @@ from app.api.v1.ssh import router as ssh_router
 from app.api.v1.terminal import router as terminal_router
 from app.api.v1.installation import router as installation_router
 from app.api.v1.images import router as images_router
+from app.api.v1.system import router as system_router
 
 api_router = APIRouter(prefix="/v1")
 api_router.include_router(auth_router, prefix="/auth", tags=["Authentication"])
@@ -17,4 +18,5 @@ api_router.include_router(ssh_router, prefix="/vms", tags=["VM SSH"])
 api_router.include_router(terminal_router, prefix="/vms", tags=["VM Terminal"])
 api_router.include_router(installation_router)
 api_router.include_router(images_router)
+api_router.include_router(system_router)
 

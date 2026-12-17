@@ -2,7 +2,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
-from app.core.config import settings
+from app.core.config import resolve_database_url, settings
 from app.core.exceptions import MigrationError
 
 
@@ -14,19 +14,13 @@ def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
-# Ensure sqlite directory exists if file-based
-if settings.DATABASE_URL.startswith("sqlite:///"):
-    db_file = settings.DATABASE_URL.replace("sqlite:///", "")
-    db_path = Path(db_file)
-    if not db_path.is_absolute():
-        # relative to backend root
-        db_path = Path.cwd() / db_path
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+# Resolve SQLite path deterministically relative to APP_DATA_DIR / backend root (never Path.cwd())
+resolved_database_url = resolve_database_url(settings.DATABASE_URL, settings.APP_DATA_DIR)
 
-connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
+connect_args = {"check_same_thread": False} if resolved_database_url.startswith("sqlite") else {}
 
 engine = create_engine(
-    settings.DATABASE_URL,
+    resolved_database_url,
     connect_args=connect_args,
     echo=False,
 )
@@ -256,6 +250,54 @@ def migrate_db(target_engine=None):
                 conn.execute(
                     text("CREATE INDEX IF NOT EXISTS ix_machine_image_builds_status ON machine_image_builds(status);")
                 )
+
+            # Task 5: Additive migration for vms.ownership_status with conservative provenance classification
+            vms_exists = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vms';")
+            ).scalar()
+            if vms_exists:
+                vms_cols = {
+                    row[1].lower()
+                    for row in conn.execute(text("PRAGMA table_info(vms);")).fetchall()
+                }
+                if "ownership_status" not in vms_cols:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE vms ADD COLUMN ownership_status VARCHAR(32) NOT NULL DEFAULT 'UNCLASSIFIED';"
+                        )
+                    )
+                    has_installs = conn.execute(
+                        text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vm_installations';")
+                    ).scalar()
+                    has_audits = conn.execute(
+                        text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='audit_logs';")
+                    ).scalar()
+                    clauses = ["source_image_id IS NOT NULL"]
+                    if has_installs:
+                        clauses.append("id IN (SELECT vm_id FROM vm_installations)")
+                    if has_audits:
+                        audit_cols = {
+                            row[1].lower()
+                            for row in conn.execute(text("PRAGMA table_info(audit_logs);")).fetchall()
+                        }
+                        if "vmx_path" in audit_cols:
+                            clauses.append(
+                                "EXISTS ("
+                                "SELECT 1 FROM audit_logs a "
+                                "WHERE a.vm_id = vms.id "
+                                "AND a.action = 'PROVISION' "
+                                "AND a.status = 'success' "
+                                "AND a.vm_id IS NOT NULL "
+                                "AND a.vmx_path IS NOT NULL "
+                                "AND trim(a.vmx_path) != '' "
+                                "AND replace(trim(lower(a.vmx_path)), '/', '\\') = replace(trim(lower(vms.vmx_path)), '/', '\\')"
+                                ")"
+                            )
+                    conn.execute(
+                        text(
+                            f"UPDATE vms SET ownership_status = 'VWS_MANAGED' WHERE {' OR '.join(clauses)};"
+                        )
+                    )
 
             conn.commit()
 

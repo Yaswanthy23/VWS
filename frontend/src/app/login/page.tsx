@@ -98,14 +98,14 @@ export default function LoginPage() {
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} autoComplete="off" className="space-y-4">
             <div>
               <Input
                 label="Username"
                 id="username"
                 name="username"
                 type="text"
-                autoComplete="username"
+                autoComplete="off"
                 autoFocus
                 disabled={loading}
                 value={username}
@@ -126,7 +126,7 @@ export default function LoginPage() {
                 id="password"
                 name="password"
                 type={showPassword ? "text" : "password"}
-                autoComplete="current-password"
+                autoComplete="new-password"
                 disabled={loading}
                 value={password}
                 onChange={(e) => {
@@ -166,11 +166,6 @@ export default function LoginPage() {
               >
                 Sign In
               </Button>
-            </div>
-
-            <div className="mt-3 p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-500 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-              <span className="font-medium text-slate-600">Default Admin:</span>
-              <span className="font-mono text-[11px] text-slate-700 select-all">admin / AdminPassword2026!</span>
             </div>
           </form>
         </div>

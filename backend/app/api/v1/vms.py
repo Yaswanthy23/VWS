@@ -23,6 +23,7 @@ from app.models.domain import (
     HostResourceInfoResponse,
     ProvisionVMRequest,
     ProvisionVMResponse,
+    VMOwnershipUpdateRequest,
 )
 from app.services.vm_service import VMService
 from app.services.provisioning_service import VMProvisioningService
@@ -241,3 +242,26 @@ async def unregister_vm(
     """
     await vm_service.unregister_vm(db=db, vm_id=vm_id, delete_files=delete_files, client_ip=client_ip)
     return None
+
+
+@router.patch("/{vm_id}/ownership", response_model=VMResponse)
+async def reclassify_vm_ownership(
+    vm_id: int,
+    req: VMOwnershipUpdateRequest,
+    auth_ctx: SessionAuthContext = Depends(require_permission("vm:ownership")),
+    db: Session = Depends(get_db),
+    vm_service: VMService = Depends(get_vm_service),
+    client_ip: str = Depends(get_client_ip),
+):
+    """
+    Admin-only endpoint to reclassify a VM's ownership_status
+    (PROTECTED_EXTERNAL, VWS_MANAGED, or UNCLASSIFIED) with audit logging.
+    """
+    return await vm_service.reclassify_ownership(
+        db=db,
+        vm_id=vm_id,
+        new_status=req.ownership_status,
+        actor_username=auth_ctx.username,
+        client_ip=client_ip,
+        reason=req.reason,
+    )

@@ -11,7 +11,13 @@ def _register_test_vm(client, sample_storage, vm_folder="Ubuntu22", vm_name="Ubu
     vmx_path = str(sample_storage / vm_folder / vm_name)
     res = client.post("/api/v1/vms/register", json={"vmx_path": vmx_path})
     assert res.status_code == 201
-    return res.json()["id"], vmx_path
+    vm_id = res.json()["id"]
+    own_res = client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test lifecycle setup"},
+    )
+    assert own_res.status_code == 200
+    return vm_id, vmx_path
 
 
 # ==============================================================================

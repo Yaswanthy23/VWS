@@ -68,13 +68,15 @@ async def retry_failed_installation(
     Safely retries a FAILED installation. Rejects READY or active installations with 409 Conflict.
     """
     from app.services.installation_worker import installation_worker
+    from app.services.vm_service import VMService
 
     vm = VMRepository.get_by_id(db, vm_id)
     if not vm:
         raise NotFoundError(f"Virtual machine with ID {vm_id} not found.")
+    VMService._assert_vws_managed(vm, "RETRY_INSTALLATION")
 
     try:
-        installation_worker.retry_installation(vm_id)
+        installation_worker.retry_installation(vm_id, db=db)
     except ValueError as exc:
         raise NotFoundError(str(exc))
     except RuntimeError as exc:

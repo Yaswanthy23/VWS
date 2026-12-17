@@ -309,6 +309,10 @@ def test_vm_lifecycle_power_operations(client, sample_storage):
     vmx_path = str(sample_storage / "Ubuntu22" / "Ubuntu22.vmx")
     reg_res = client.post("/api/v1/vms/register", json={"vmx_path": vmx_path})
     vm_id = reg_res.json()["id"]
+    assert client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test setup"},
+    ).status_code == 200
 
     # 1. Start VM
     start_res = client.post(f"/api/v1/vms/{vm_id}/power", json={"action": "start"})
@@ -335,6 +339,10 @@ def test_audit_logging_lifecycle(client, sample_storage):
     vmx_path = str(sample_storage / "Ubuntu22" / "Ubuntu22.vmx")
     reg_res = client.post("/api/v1/vms/register", json={"vmx_path": vmx_path})
     vm_id = reg_res.json()["id"]
+    assert client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test setup"},
+    ).status_code == 200
 
     # Trigger action
     client.post(f"/api/v1/vms/{vm_id}/power", json={"action": "start"})
@@ -359,6 +367,10 @@ def test_unregister_vm(client, sample_storage):
     vmx_path = str(sample_storage / "Ubuntu22" / "Ubuntu22.vmx")
     reg_res = client.post("/api/v1/vms/register", json={"vmx_path": vmx_path})
     vm_id = reg_res.json()["id"]
+    assert client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test setup"},
+    ).status_code == 200
 
     # Delete (unregister)
     del_res = client.delete(f"/api/v1/vms/{vm_id}")
@@ -373,23 +385,32 @@ def test_unregister_vm(client, sample_storage):
 
 
 def test_auto_prune_missing_vm_on_disk(client, sample_storage):
-    """When a registered VM's .vmx is deleted from disk, sync automatically removes it from VWS."""
+    """When a registered VM's .vmx is missing on disk, safe reconciliation preserves the DB record and marks inventory_status=vmx_missing."""
     vmx_path = sample_storage / "Ubuntu22" / "Ubuntu22.vmx"
     reg_res = client.post("/api/v1/vms/register", json={"vmx_path": str(vmx_path)})
     assert reg_res.status_code == 201
     vm_id = reg_res.json()["id"]
+    assert client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test setup"},
+    ).status_code == 200
 
     # Delete the .vmx file from disk
     vmx_path.unlink()
 
-    # Listing VMs with sync=true automatically prunes the missing VM
+    # Listing VMs with sync=true preserves the VM record with unknown/vmx_missing status
     list_res = client.get("/api/v1/vms")
     assert list_res.status_code == 200
-    assert all(vm["id"] != vm_id for vm in list_res.json())
+    matching = [vm for vm in list_res.json() if vm["id"] == vm_id]
+    assert len(matching) == 1
+    assert matching[0]["status"] == "unknown"
+    assert matching[0]["inventory_status"] == "vmx_missing"
+    assert matching[0]["ownership_status"] == "VWS_MANAGED"
 
-    # Direct GET also returns 404
+    # Direct GET also returns 200 with vmx_missing
     get_res = client.get(f"/api/v1/vms/{vm_id}")
-    assert get_res.status_code == 404
+    assert get_res.status_code == 200
+    assert get_res.json()["inventory_status"] == "vmx_missing"
 
 
 def test_update_vm_hardware_and_disk_expand(client, sample_storage, mock_driver):
@@ -405,6 +426,10 @@ def test_update_vm_hardware_and_disk_expand(client, sample_storage, mock_driver)
     reg_res = client.post("/api/v1/vms/register", json={"vmx_path": str(vmx_path)})
     assert reg_res.status_code == 201
     vm_id = reg_res.json()["id"]
+    assert client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test setup"},
+    ).status_code == 200
 
     # Update CPU, RAM, and expand disk from 20 GB -> 30 GB
     patch_res = client.patch(
@@ -439,6 +464,10 @@ def test_delete_vm_files_from_disk(client, sample_storage):
     vmx_path = vm_dir / "Ubuntu22.vmx"
     reg_res = client.post("/api/v1/vms/register", json={"vmx_path": str(vmx_path)})
     vm_id = reg_res.json()["id"]
+    assert client.patch(
+        f"/api/v1/vms/{vm_id}/ownership",
+        json={"ownership_status": "VWS_MANAGED", "reason": "Test setup"},
+    ).status_code == 200
 
     # Refuse permanent deletion while running
     client.post(f"/api/v1/vms/{vm_id}/power", json={"action": "start"})

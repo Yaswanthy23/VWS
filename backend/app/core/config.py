@@ -5,13 +5,44 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+_BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
+_PROJECT_ROOT = _BACKEND_ROOT.parent
+
+
+def resolve_database_url(
+    database_url: str,
+    app_data_dir: Optional[Path] = None,
+    backend_root: Path = _BACKEND_ROOT,
+) -> str:
+    """
+    Resolve file-based SQLite DATABASE_URL deterministically relative to backend_root
+    (never Path.cwd()), preserving existing deployments and creating parent dirs safely.
+    """
+    if not database_url.startswith("sqlite:///"):
+        return database_url
+    raw_path = database_url[len("sqlite:///"):]
+    if raw_path == ":memory:" or not raw_path:
+        return database_url
+    db_path = Path(raw_path)
+    if not db_path.is_absolute():
+        if raw_path.startswith("./data/") or raw_path.startswith(".\\data\\") or raw_path.startswith("data/") or raw_path.startswith("data\\"):
+            rel_under_data = Path(raw_path).parts[1:]
+            base_data = app_data_dir if app_data_dir is not None else (backend_root / "data")
+            db_path = base_data.joinpath(*rel_under_data) if rel_under_data else base_data
+        else:
+            db_path = backend_root / db_path
+    resolved = db_path.resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{resolved.as_posix()}"
 
 
 class Settings(BaseSettings):
     HOST: str = "127.0.0.1"
     PORT: int = 8000
     DEBUG: bool = True
+
+    # Deterministic application data directory (independent of Path.cwd())
+    APP_DATA_DIR: Path = _BACKEND_ROOT / "data"
 
     # Database
     DATABASE_URL: str = "sqlite:///./data/mini_cloud.db"
@@ -72,12 +103,6 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: List[str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://192.168.232.1:3000",
-        "http://192.168.232.1:8000",
-        "http://192.168.1.59:3000",
-        "http://192.168.1.59:8000",
     ]
     ALLOWED_VM_CIDRS: List[str] = [
         "10.0.0.0/8",
@@ -106,6 +131,30 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore",
     )
+
+    @field_validator("APP_DATA_DIR", mode="before")
+    @classmethod
+    def resolve_app_data_dir(cls, v: Union[str, Path]) -> Path:
+        p = Path(v)
+        if not p.is_absolute():
+            p = _BACKEND_ROOT / p
+        return p.resolve()
+
+    @field_validator("ALLOWED_ORIGINS", mode="before")
+    @classmethod
+    def parse_allowed_origins(cls, v: Union[str, List[str]]) -> List[str]:
+        if isinstance(v, str):
+            v_trimmed = v.strip()
+            if v_trimmed.startswith("[") and v_trimmed.endswith("]"):
+                try:
+                    parsed = json.loads(v_trimmed)
+                    return [str(item).strip().rstrip("/") for item in parsed if str(item).strip()]
+                except Exception:
+                    pass
+            return [item.strip().rstrip("/") for item in v_trimmed.split(",") if item.strip()]
+        elif isinstance(v, (list, tuple)):
+            return [str(item).strip().rstrip("/") for item in v if str(item).strip()]
+        return []
 
     @field_validator("ALLOWED_VM_DIRECTORIES", "VM_SEARCH_PATHS", "ALLOWED_ISO_DIRECTORIES", "ALLOWED_IMAGE_DIRECTORIES", mode="before")
     @classmethod

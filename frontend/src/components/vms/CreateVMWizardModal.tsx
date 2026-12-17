@@ -858,10 +858,10 @@ export function CreateVMWizardModal({
                           </div>
                         )}
                         <Input
-                          label="Guest Password (optional, for console/sudo)"
+                          label="Guest Password (optional)"
                           type="password"
                           autoComplete="new-password"
-                          placeholder="Min 6 characters"
+                          placeholder="Min 4 characters (for console/sudo)"
                           value={ciPassword}
                           onChange={(e) => setCiPassword(e.target.value)}
                           maxLength={128}

@@ -20,6 +20,7 @@ class VMRecord(Base):
     memory_mb = Column(Integer, default=1024)
     guest_os = Column(String(100), default="other")
     source_image_id = Column(Integer, ForeignKey("machine_images.id", ondelete="RESTRICT"), nullable=True, index=True)
+    ownership_status = Column(String(32), nullable=False, default="UNCLASSIFIED", server_default="UNCLASSIFIED")
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 

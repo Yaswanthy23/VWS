@@ -16,6 +16,7 @@ from app.core.exceptions import (
     ConfirmationRequiredError,
     ValidationError,
     SecurityValidationError,
+    OwnershipProtectionError,
 )
 from app.core.logging import logger
 from app.core.security import validate_vm_path
@@ -28,6 +29,7 @@ from app.drivers.vmx_generator import (
 from app.drivers.vmx_parser import parse_vmx_file
 from app.models.domain import (
     RegisterVMRequest,
+    VMOwnershipStatus,
     UpdateVMHardwareRequest,
     PowerActionRequest,
     StartVMRequest,
@@ -37,6 +39,7 @@ from app.models.domain import (
     SuspendVMRequest,
     VMResponse,
     VMStatus,
+    VMInventoryStatus,
     VMAction,
     PowerMode,
     AuditStatus,
@@ -94,7 +97,7 @@ class VMService:
             # Step 5: Determine hypervisor runtime status
             current_status = await self.driver.get_vm_status(canonical_str)
 
-            # Step 6: Create database record
+            # Step 6: Create database record (manually registered VMs default to UNCLASSIFIED)
             new_vm = VMRecord(
                 name=vm_name,
                 vmx_path=canonical_str,
@@ -103,6 +106,7 @@ class VMService:
                 cpus=specs.cpus,
                 memory_mb=specs.memory_mb,
                 guest_os=specs.guest_os,
+                ownership_status=VMOwnershipStatus.UNCLASSIFIED.value,
             )
             created_record = VMRepository.create(db, new_vm)
 
@@ -149,60 +153,118 @@ class VMService:
             )
             raise
 
-    def _prune_if_missing_on_disk(self, db: Session, record: VMRecord) -> bool:
+    def _inspect_vmx_accessibility(self, vmx_path_str: str) -> tuple[VMInventoryStatus, Optional[str]]:
         """
-        Automatically removes a registered VM from the database when its .vmx
-        file no longer exists on disk, recording an audit trail entry.
-        Returns True if pruned, False if the file still exists.
+        Non-destructively inspects whether a VM's .vmx file is accessible on disk.
+        Distinguishes confirmed missing VMX files, unavailable storage volumes,
+        and permission-denied errors without ever deleting database records.
         """
+        vmx_path = Path(vmx_path_str)
         try:
-            exists = Path(record.vmx_path).exists()
-        except OSError:
-            exists = False
+            anchor = Path(vmx_path.anchor) if vmx_path.anchor else None
+            if anchor is not None and not anchor.exists():
+                return (
+                    VMInventoryStatus.STORAGE_UNAVAILABLE,
+                    f"Storage volume '{anchor}' is unavailable.",
+                )
 
-        if exists:
-            return False
+            parent = vmx_path.parent
+            if not parent.exists():
+                resolved_allowed = [Path(d).resolve() for d in settings.ALLOWED_VM_DIRECTORIES]
+                matching_roots = [
+                    root for root in resolved_allowed
+                    if vmx_path == root or root in vmx_path.parents
+                ]
+                if not matching_roots or not any(root.exists() for root in matching_roots):
+                    return (
+                        VMInventoryStatus.STORAGE_UNAVAILABLE,
+                        f"Storage directory '{parent}' is unavailable.",
+                    )
+                return (
+                    VMInventoryStatus.VMX_MISSING,
+                    f"VMX file '{vmx_path}' was not found on disk.",
+                )
 
-        logger.info(
-            "VM %s ('%s') .vmx file missing on disk (%s); automatically pruning from inventory.",
-            record.id,
-            record.name,
-            record.vmx_path,
-        )
-        AuditRepository.create_entry(
-            db=db,
-            action="AUTO_PRUNE",
-            vm_id=record.id,
-            vm_name=record.name,
-            vmx_path=record.vmx_path,
-            status=AuditStatus.SUCCESS,
-            details="Automatically removed VM record after .vmx file was deleted from disk.",
-        )
-        db.delete(record)
-        db.commit()
-        return True
+            if not vmx_path.exists():
+                return (
+                    VMInventoryStatus.VMX_MISSING,
+                    f"VMX file '{vmx_path}' was not found on disk.",
+                )
+
+            with open(vmx_path, "rb"):
+                pass
+            return (VMInventoryStatus.AVAILABLE, None)
+        except PermissionError as exc:
+            return (
+                VMInventoryStatus.PERMISSION_DENIED,
+                f"Permission denied accessing '{vmx_path}': {exc}",
+            )
+        except OSError as exc:
+            import errno
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                return (
+                    VMInventoryStatus.PERMISSION_DENIED,
+                    f"Permission denied accessing '{vmx_path}': {exc}",
+                )
+            return (
+                VMInventoryStatus.STORAGE_UNAVAILABLE,
+                f"Storage unavailable for '{vmx_path}': {exc}",
+            )
+
+    async def _reconcile_runtime_inventory(
+        self, db: Session, record: VMRecord
+    ) -> tuple[VMInventoryStatus, Optional[str]]:
+        """
+        Safely reconciles runtime and disk inventory status for a VM record.
+        Never deletes database records or alters ownership_status.
+        """
+        inv_status, inv_detail = self._inspect_vmx_accessibility(record.vmx_path)
+        if inv_status != VMInventoryStatus.AVAILABLE:
+            logger.warning(
+                "VM %s ('%s') inventory check returned %s (%s); preserving DB record and ownership '%s'.",
+                record.id,
+                record.name,
+                inv_status.value,
+                inv_detail,
+                getattr(record, "ownership_status", VMOwnershipStatus.UNCLASSIFIED.value),
+            )
+            if record.status != VMStatus.UNKNOWN.value:
+                VMRepository.update_status(db, record.id, VMStatus.UNKNOWN.value)
+            return inv_status, inv_detail
+
+        try:
+            current_status = await self.driver.get_vm_status(record.vmx_path)
+            if record.status != current_status.value:
+                VMRepository.update_status(db, record.id, current_status.value)
+            return VMInventoryStatus.AVAILABLE, None
+        except Exception as e:
+            logger.warning("Failed to refresh hypervisor status for VM %s: %s", record.id, e)
+            if record.status != VMStatus.UNKNOWN.value:
+                VMRepository.update_status(db, record.id, VMStatus.UNKNOWN.value)
+            return (
+                VMInventoryStatus.HYPERVISOR_UNAVAILABLE,
+                f"VMware inventory unavailable: {e}",
+            )
 
     async def list_vms(self, db: Session, sync_runtime: bool = True) -> List[VMResponse]:
         """
         Lists all registered VMs.
-        If sync_runtime is True, prunes VMs whose .vmx files were removed from disk,
-        queries the hypervisor for current power state, and updates the database if changed.
+        If sync_runtime is True, safely reconciles disk accessibility and hypervisor
+        runtime state without ever deleting database records or altering ownership_status.
         """
         records = VMRepository.list_all(db)
         results: List[VMResponse] = []
 
         for record in records:
+            inv_status = VMInventoryStatus.AVAILABLE
+            inv_detail: Optional[str] = None
             if sync_runtime:
-                if self._prune_if_missing_on_disk(db, record):
-                    continue
-                try:
-                    current_status = await self.driver.get_vm_status(record.vmx_path)
-                    if record.status != current_status.value:
-                        VMRepository.update_status(db, record.id, current_status.value)
-                except Exception as e:
-                    logger.warning("Failed to refresh status for VM %s: %s", record.id, e)
+                inv_status, inv_detail = await self._reconcile_runtime_inventory(db, record)
 
-            results.append(VMResponse.model_validate(record))
+            resp = VMResponse.model_validate(record)
+            resp.inventory_status = inv_status
+            resp.inventory_detail = inv_detail
+            results.append(resp)
 
         return results
 
@@ -211,26 +273,83 @@ class VMService:
         if not record:
             raise VMNotFoundError(f"VM with ID {vm_id} does not exist.")
 
+        inv_status = VMInventoryStatus.AVAILABLE
+        inv_detail: Optional[str] = None
         if sync_runtime:
-            if self._prune_if_missing_on_disk(db, record):
-                raise VMNotFoundError(
-                    f"VM with ID {vm_id} no longer exists on disk and was removed from inventory."
-                )
-            try:
-                current_status = await self.driver.get_vm_status(record.vmx_path)
-                if record.status != current_status.value:
-                    record = VMRepository.update_status(db, record.id, current_status.value)
-            except Exception as e:
-                logger.warning("Failed to sync runtime status for VM %s: %s", vm_id, e)
+            inv_status, inv_detail = await self._reconcile_runtime_inventory(db, record)
 
         resp = VMResponse.model_validate(record)
-        vmdk_path, disk_gb = get_primary_vmdk_info(Path(record.vmx_path))
-        resp.disk_gb = disk_gb
-        try:
-            resp.disk_physical_bytes = vmdk_path.stat().st_size if vmdk_path and vmdk_path.exists() else None
-        except OSError:
+        resp.inventory_status = inv_status
+        resp.inventory_detail = inv_detail
+        if inv_status == VMInventoryStatus.AVAILABLE:
+            vmdk_path, disk_gb = get_primary_vmdk_info(Path(record.vmx_path))
+            resp.disk_gb = disk_gb
+            try:
+                resp.disk_physical_bytes = vmdk_path.stat().st_size if vmdk_path and vmdk_path.exists() else None
+            except OSError:
+                resp.disk_physical_bytes = None
+        else:
+            resp.disk_gb = None
             resp.disk_physical_bytes = None
         return resp
+
+    @staticmethod
+    def _assert_vws_managed(record: VMRecord, operation: str) -> None:
+        current = getattr(record, "ownership_status", None) or VMOwnershipStatus.UNCLASSIFIED.value
+        if current != VMOwnershipStatus.VWS_MANAGED.value:
+            raise OwnershipProtectionError(
+                f"Operation '{operation}' blocked: VM '{record.name}' (ID {record.id}) has ownership "
+                f"status '{current}'. Only 'VWS_MANAGED' VMs allow lifecycle, hardware, or deletion operations."
+            )
+
+    async def reclassify_ownership(
+        self,
+        db: Session,
+        vm_id: int,
+        new_status: VMOwnershipStatus,
+        actor_username: str,
+        client_ip: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> VMResponse:
+        clean_reason = reason.strip() if reason else ""
+        if new_status == VMOwnershipStatus.VWS_MANAGED and not clean_reason:
+            raise ValidationError(
+                "A non-empty reason is required when promoting a VM to 'VWS_MANAGED'."
+            )
+
+        async with vm_lock_manager.acquire(vm_id):
+            start_time = time.perf_counter()
+            record = VMRepository.get_by_id(db, vm_id)
+            if not record:
+                raise VMNotFoundError(f"VM with ID {vm_id} does not exist.")
+            prev_status = getattr(record, "ownership_status", None) or VMOwnershipStatus.UNCLASSIFIED.value
+            reason_note = f"; reason: {clean_reason}" if clean_reason else ""
+            elapsed_ms = (time.perf_counter() - start_time) * 1000.0
+
+            try:
+                record.ownership_status = new_status.value
+                AuditRepository.create_entry(
+                    db=db,
+                    action="OWNERSHIP_RECLASSIFY",
+                    vm_id=record.id,
+                    vm_name=record.name,
+                    vmx_path=record.vmx_path,
+                    status=AuditStatus.SUCCESS,
+                    client_ip=client_ip,
+                    execution_time_ms=elapsed_ms,
+                    details=(
+                        f"Ownership changed from '{prev_status}' to '{new_status.value}' "
+                        f"by '{actor_username}'{reason_note}"
+                    ),
+                    commit=False,
+                )
+                db.commit()
+                db.refresh(record)
+            except Exception:
+                db.rollback()
+                raise
+
+            return VMResponse.model_validate(record)
 
     async def _execute_lifecycle_op(
         self,
@@ -255,6 +374,7 @@ class VMService:
             record = VMRepository.get_by_id(db, vm_id)
             if not record:
                 raise VMNotFoundError(f"VM with ID {vm_id} does not exist.")
+            self._assert_vws_managed(record, action_name)
 
             # Step 1: Create audit record before execution
             audit_entry = AuditRepository.create_entry(
@@ -518,6 +638,7 @@ class VMService:
             record = VMRepository.get_by_id(db, vm_id)
             if not record:
                 raise VMNotFoundError(f"VM with ID {vm_id} does not exist.")
+            self._assert_vws_managed(record, "UPDATE_HARDWARE")
 
             audit_entry = AuditRepository.create_entry(
                 db=db,
@@ -638,6 +759,7 @@ class VMService:
             record = VMRepository.get_by_id(db, vm_id)
             if not record:
                 raise VMNotFoundError(f"VM with ID {vm_id} does not exist.")
+            self._assert_vws_managed(record, "DELETE_VM" if delete_files else "UNREGISTER")
 
             audit_entry = AuditRepository.create_entry(
                 db=db,

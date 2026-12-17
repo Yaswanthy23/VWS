@@ -106,8 +106,8 @@ export function validateCloudInitForm(values: CloudInitFormValues): string | nul
   }
 
   if (password) {
-    if (password.length < 6) {
-      return "Guest password must be at least 6 characters.";
+    if (password.length < 4) {
+      return "Guest password must be at least 4 characters.";
     }
     if (password !== values.confirmPassword) {
       return "Guest password and confirmation do not match.";

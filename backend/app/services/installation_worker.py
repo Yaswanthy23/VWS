@@ -91,20 +91,28 @@ class InstallationWorkerRegistry:
         logger.info("[worker] Submitted installation task for VM %d (task: %s)", vm_id, task.get_name())
         return True
 
-    def retry_installation(self, vm_id: int) -> bool:
+    def retry_installation(self, vm_id: int, db=None) -> bool:
         """
         Safely retries a FAILED installation.
-        Never allows retrying a READY or currently active installation.
+        Never allows retrying a READY or currently active installation,
+        and enforces VWS_MANAGED ownership before scheduling any work.
         """
         from app.models.domain import InstallationStatus
-        from app.models.orm import VMInstallationRecord
+        from app.models.orm import VMInstallationRecord, VMRecord
+        from app.services.vm_service import VMService
 
         if self.is_running(vm_id):
             return False
 
-        db = SessionLocal()
+        owns_session = db is None
+        session = db if db is not None else SessionLocal()
         try:
-            record = db.query(VMInstallationRecord).filter_by(vm_id=vm_id).first()
+            vm_record = session.query(VMRecord).filter_by(id=vm_id).first()
+            if not vm_record:
+                raise ValueError(f"Virtual machine with ID {vm_id} not found.")
+            VMService._assert_vws_managed(vm_record, "RETRY_INSTALLATION")
+
+            record = session.query(VMInstallationRecord).filter_by(vm_id=vm_id).first()
             if not record:
                 raise ValueError(f"No installation record found for VM {vm_id}.")
             if record.status == InstallationStatus.READY:
@@ -118,9 +126,10 @@ class InstallationWorkerRegistry:
             record.error_message = None
             record.completed_at = None
             record.phase_detail = "Queued for installation retry"
-            db.commit()
+            session.commit()
         finally:
-            db.close()
+            if owns_session:
+                session.close()
 
         return self.submit_installation(vm_id)
 

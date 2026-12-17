@@ -142,21 +142,42 @@ def _get_vmx_network_mode(vmx_path: str) -> Optional[str]:
     return None
 
 
+def _get_vmware_dhcp_lease_files() -> list[Path]:
+    """
+    Resolve VMware Workstation DHCP lease files dynamically from %ProgramData%
+    on Windows (falling back to ALLUSERSPROFILE or C:\\ProgramData) and standard
+    Linux paths, without hardcoding C:\\ProgramData.
+    """
+    candidates: list[Path] = []
+    if os.name == "nt":
+        program_data = Path(
+            os.environ.get("ProgramData")
+            or os.environ.get("ALLUSERSPROFILE")
+            or r"C:\ProgramData"
+        )
+        candidates.extend([
+            program_data / "VMware" / "vmnetdhcp.leases",
+            program_data / "VMware" / "vmnet8" / "dhcpd" / "dhcpd.leases",
+        ])
+    else:
+        candidates.extend([
+            Path("/etc/vmware/vmnet8/dhcpd/dhcpd.leases"),
+            Path("/etc/vmware/vmnet1/dhcpd/dhcpd.leases"),
+        ])
+    return candidates
+
+
 def _lookup_ip_from_vmware_dhcp_leases(
     mac_address: str,
     min_start_utc: Optional[str] = None,
 ) -> Optional[str]:
     """
     Correlate a VM MAC address with VMware Workstation NAT/Host-only DHCP leases
-    (C:\\ProgramData\\VMware\\vmnetdhcp.leases on Windows or /etc/vmware/*/dhcpd/dhcpd.leases on Linux).
+    (%ProgramData%\\VMware\\vmnetdhcp.leases on Windows or /etc/vmware/*/dhcpd/dhcpd.leases on Linux).
     Picks the lease with the latest `starts` timestamp (optionally >= min_start_utc).
     """
     mac_norm = mac_address.strip().lower().replace("-", ":")
-    candidate_files = [
-        Path(r"C:\ProgramData\VMware\vmnetdhcp.leases"),
-        Path("/etc/vmware/vmnet8/dhcpd/dhcpd.leases"),
-        Path("/etc/vmware/vmnet1/dhcpd/dhcpd.leases"),
-    ]
+    candidate_files = _get_vmware_dhcp_lease_files()
     lease_block_re = re.compile(
         r"lease\s+(\d+\.\d+\.\d+\.\d+)\s*\{(.*?)\}",
         re.DOTALL | re.IGNORECASE,
@@ -237,6 +258,58 @@ async def _lookup_ip_from_arp_table(mac_address: str) -> Optional[str]:
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _query_arp)
+
+
+async def _populate_bridged_arp_cache(port: int = 22) -> None:
+    """
+    Actively probe local RFC1918 /24 LAN subnets on TCP `port` so the OS ARP cache
+    learns the MAC->IP mapping of newly booted Bridged guests that have not yet
+    communicated with the host. Never selects an IP directly; caller must still
+    match the exact VM MAC address via `_lookup_ip_from_arp_table`.
+    """
+    import concurrent.futures
+    import ipaddress
+
+    def _sweep() -> None:
+        prefixes: set[str] = set()
+        try:
+            hostname = socket.gethostname()
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                ip_str = info[4][0]
+                try:
+                    ip_obj = ipaddress.ip_address(ip_str)
+                    if ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                        parts = ip_str.split(".")
+                        if len(parts) == 4:
+                            prefixes.add(".".join(parts[:3]))
+                except ValueError:
+                    continue
+        except Exception:
+            return
+
+        if not prefixes:
+            return
+
+        targets = [f"{prefix}.{i}" for prefix in sorted(prefixes)[:3] for i in range(1, 255)]
+
+        def _probe_one(target_ip: str) -> None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.15)
+            try:
+                sock.connect_ex((target_ip, port))
+            except OSError:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
+            list(pool.map(_probe_one, targets))
+
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _sweep)
 
 
 def _get_vmware_log_path(vmx_path: str) -> Path:
@@ -789,6 +862,13 @@ class InstallationOrchestrator:
             return await asyncio.wait_for(_poll(), timeout=effective_timeout)
         except asyncio.TimeoutError:
             if not ip_resolved and last_resolve_exc is not None:
+                if isinstance(last_resolve_exc, ProvisioningDiagnosticError):
+                    msg = re.sub(
+                        r"within [0-9.]+s",
+                        f"within {effective_timeout}s",
+                        last_resolve_exc.message,
+                    )
+                    raise ProvisioningDiagnosticError(last_resolve_exc.code, msg) from last_resolve_exc
                 raise last_resolve_exc
             raise ProvisioningDiagnosticError(
                 "SSH_PORT_UNREACHABLE",
@@ -1031,6 +1111,7 @@ class InstallationOrchestrator:
         net_mode = _get_vmx_network_mode(vm.vmx_path) if vm else None
 
         async def _poll_ip() -> tuple[str, int]:
+            last_arp_sweep_ts = 0.0
             while True:
                 # 1. Explicit host_override
                 if cred and cred.host_override:
@@ -1063,6 +1144,12 @@ class InstallationOrchestrator:
                 # 4. MAC correlation with ARP/neighbor table (bridged/NAT fallback)
                 if mac:
                     arp_ip = await _lookup_ip_from_arp_table(mac)
+                    if not arp_ip and net_mode == "bridged":
+                        now_mono = asyncio.get_running_loop().time()
+                        if now_mono - last_arp_sweep_ts >= 15.0:
+                            last_arp_sweep_ts = now_mono
+                            await _populate_bridged_arp_cache(port=port)
+                            arp_ip = await _lookup_ip_from_arp_table(mac)
                     if arp_ip:
                         try:
                             validated = resolve_and_validate_host(arp_ip)

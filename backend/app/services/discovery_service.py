@@ -8,7 +8,7 @@ from app.core.logging import logger
 from app.core.security import is_path_within_allowed
 from app.drivers.base import BaseHypervisorDriver
 from app.drivers.vmx_parser import parse_vmx_file
-from app.models.domain import DiscoveredVM, DiscoveryResponse, VMStatus
+from app.models.domain import DiscoveredVM, DiscoveryResponse, VMOwnershipStatus, VMStatus
 from app.repositories.vm_repo import VMRepository
 
 
@@ -32,7 +32,7 @@ class DiscoveryService:
 
         # Get all currently registered VM paths for fast lookup
         registered_records = VMRepository.list_all(db)
-        registered_map = {r.vmx_path: r.id for r in registered_records}
+        registered_map = {r.vmx_path: r for r in registered_records}
 
         for root_dir in search_dirs:
             resolved_root = root_dir.resolve()
@@ -72,8 +72,14 @@ class DiscoveryService:
                             specs = None
                             status = VMStatus.UNKNOWN
 
-                        is_registered = canonical_str in registered_map
-                        registered_id = registered_map.get(canonical_str)
+                        reg_record = registered_map.get(canonical_str)
+                        is_registered = reg_record is not None
+                        registered_id = reg_record.id if reg_record else None
+                        ownership_status = (
+                            VMOwnershipStatus(reg_record.ownership_status)
+                            if reg_record and getattr(reg_record, "ownership_status", None)
+                            else VMOwnershipStatus.UNCLASSIFIED
+                        )
 
                         discovered_vms.append(
                             DiscoveredVM(
@@ -85,6 +91,7 @@ class DiscoveryService:
                                 status=status,
                                 is_registered=is_registered,
                                 registered_vm_id=registered_id,
+                                ownership_status=ownership_status,
                             )
                         )
 

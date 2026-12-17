@@ -18,9 +18,11 @@ class AuditRepository:
         error_message: Optional[str] = None,
         client_ip: Optional[str] = None,
         details: Optional[str] = None,
+        commit: bool = True,
     ) -> AuditLogRecord:
         """
         Records an audit entry. Defaults to status 'in_progress'.
+        Set commit=False to participate in a caller-managed transaction.
         """
         status_val = status.value if isinstance(status, AuditStatus) else str(status)
         record = AuditLogRecord(
@@ -36,8 +38,11 @@ class AuditRepository:
             details=details,
         )
         db.add(record)
-        db.commit()
-        db.refresh(record)
+        if commit:
+            db.commit()
+            db.refresh(record)
+        else:
+            db.flush()
         return record
 
     @staticmethod

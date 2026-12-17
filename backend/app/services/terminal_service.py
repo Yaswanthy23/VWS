@@ -98,18 +98,19 @@ class TerminalService:
         duration_ms = (time.perf_counter() - start_time) * 1000
 
         user_tag = f"by user '{user_id}' " if user_id else ""
-        AuditRepository.create_entry(
-            db=self.db,
-            action="SSH_TEST_CONNECTION",
-            vm_id=vm_id,
-            vm_name=creds.get("vm_name"),
-            vmx_path=creds.get("vmx_path"),
-            status=AuditStatus.SUCCESS if result.success else AuditStatus.FAILED,
-            execution_time_ms=round(duration_ms, 2),
-            error_message=None if result.success else result.message,
-            client_ip=client_ip,
-            details=f"Target: {target_host}:{creds['port']}, user: {creds['username']}, {user_tag}success: {result.success}",
-        )
+        if not result.success:
+            AuditRepository.create_entry(
+                db=self.db,
+                action="SSH_TEST_CONNECTION",
+                vm_id=vm_id,
+                vm_name=creds.get("vm_name"),
+                vmx_path=creds.get("vmx_path"),
+                status=AuditStatus.FAILED,
+                execution_time_ms=round(duration_ms, 2),
+                error_message=result.message,
+                client_ip=client_ip,
+                details=f"Target: {target_host}:{creds['port']}, user: {creds['username']}, {user_tag}failed",
+            )
 
         return result
 
@@ -181,17 +182,6 @@ class TerminalService:
             session_token_id=session_token_id,
         )
 
-        AuditRepository.create_entry(
-            db=self.db,
-            action="SSH_TERMINAL_TICKET_ISSUED",
-            vm_id=vm_id,
-            vm_name=creds.get("vm_name"),
-            vmx_path=creds.get("vmx_path"),
-            status=AuditStatus.SUCCESS,
-            client_ip=client_ip,
-            details=f"Issued single-use ticket for VM ID {vm_id} to user '{user_id}', expires in {settings.TERMINAL_TICKET_TTL_SECONDS}s",
-        )
-
         expires_in = max(1, int(ticket.expires_at - time.time()))
         ws_url = f"/api/v1/vms/{vm_id}/terminal/ws?ticket={ticket.ticket}"
         return TerminalTicketResponse(
@@ -210,7 +200,11 @@ class TerminalService:
         if origin_clean in [o.rstrip("/") for o in settings.ALLOWED_ORIGINS]:
             return True
 
-        # Allow local and private IP origins (LAN, VMware host-only / NAT adapters, loopback)
+        # In production (DEBUG=False), strictly enforce ALLOWED_ORIGINS.
+        if not settings.DEBUG:
+            return False
+
+        # In development (DEBUG=True), allow local/private IP origins for convenience.
         try:
             import ipaddress
             from urllib.parse import urlparse

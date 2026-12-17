@@ -351,4 +351,98 @@ describe("Typed ApiClient & Error Mapping", () => {
       assert.match(apiErr.message, /Failed to connect to backend server/);
     }
   });
+
+  it("resolves NEXT_PUBLIC_API_URL, reverse-proxy same-origin, and local dev port 3000 cleanly", () => {
+    const prevApi = process.env.NEXT_PUBLIC_API_URL;
+    const prevWs = process.env.NEXT_PUBLIC_WS_URL;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+
+    try {
+      // 1. Explicit NEXT_PUBLIC_API_URL overrides window.location
+      process.env.NEXT_PUBLIC_API_URL = "https://api.example.com/";
+      delete process.env.NEXT_PUBLIC_WS_URL;
+      (globalThis as { window?: unknown }).window = {
+        location: { hostname: "vws.example.com", protocol: "https:", port: "", origin: "https://vws.example.com" },
+      };
+      const envClient = new ApiClient({ fetchFn: mockFetch as unknown as typeof fetch });
+      assert.equal(envClient.baseUrl, "https://api.example.com");
+      assert.equal(envClient.wsBaseUrl, "wss://api.example.com");
+
+      // 2. same-origin / reverse-proxy "/" resolves to empty relative baseUrl
+      process.env.NEXT_PUBLIC_API_URL = "/";
+      const sameOriginClient = new ApiClient({ fetchFn: mockFetch as unknown as typeof fetch });
+      assert.equal(sameOriginClient.baseUrl, "");
+      assert.equal(sameOriginClient.wsBaseUrl, "wss://vws.example.com");
+
+      // 3. No NEXT_PUBLIC_API_URL behind reverse proxy (port != 3000) uses window.location.origin
+      delete process.env.NEXT_PUBLIC_API_URL;
+      const proxyClient = new ApiClient({ fetchFn: mockFetch as unknown as typeof fetch });
+      assert.equal(proxyClient.baseUrl, "https://vws.example.com");
+
+      // 4. Local Next.js server on port 3000 without env override maps to :8000 on same hostname
+      (globalThis as { window?: unknown }).window = {
+        location: { hostname: "10.20.30.40", protocol: "http:", port: "3000", origin: "http://10.20.30.40:3000" },
+      };
+      const devClient = new ApiClient({ fetchFn: mockFetch as unknown as typeof fetch });
+      assert.equal(devClient.baseUrl, "http://10.20.30.40:8000");
+      assert.equal(devClient.wsBaseUrl, "ws://10.20.30.40:8000");
+
+      // 5. Loopback NEXT_PUBLIC_API_URL on non-loopback LAN browser maps to browser hostname:8000
+      process.env.NEXT_PUBLIC_API_URL = "http://127.0.0.1:8000";
+      process.env.NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:8000";
+      (globalThis as { window?: unknown }).window = {
+        location: { hostname: "10.12.61.24", protocol: "http:", port: "3000", origin: "http://10.12.61.24:3000" },
+      };
+      const lanClient = new ApiClient({ fetchFn: mockFetch as unknown as typeof fetch });
+      assert.equal(lanClient.baseUrl, "http://10.12.61.24:8000");
+      assert.equal(lanClient.wsBaseUrl, "ws://10.12.61.24:8000");
+    } finally {
+      if (prevApi === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+      else process.env.NEXT_PUBLIC_API_URL = prevApi;
+      if (prevWs === undefined) delete process.env.NEXT_PUBLIC_WS_URL;
+      else process.env.NEXT_PUBLIC_WS_URL = prevWs;
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it("fetches host inventory and deployment readiness (P7.2)", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({
+        os_name: "Windows",
+        os_version: "24H2",
+        architecture: "AMD64",
+        hostname: "vws-host",
+        cpu_logical_processors: 8,
+        memory_total_mb: 16384,
+        memory_available_mb: 8192,
+        memory_utilization_percent: 50.0,
+        storage_volumes: [],
+        vmware: { installed: true, services: [] },
+        network_adapters: [],
+        collected_at: "2026-12-15T00:00:00Z",
+      }),
+    });
+    const inv = await client.system.getHostInventory();
+    assert.equal(inv.hostname, "vws-host");
+    assert.equal(mockFetch.calls[0].url, "http://127.0.0.1:8000/api/v1/system/host-inventory");
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
+      json: async () => ({
+        overall_status: "WARN",
+        can_run_vm_operations: true,
+        checks: [{ id: "network_adapters", status: "WARN", message: "Wi-Fi only", blocks_operations: false }],
+        checked_at: "2026-12-15T00:00:00Z",
+      }),
+    });
+    const rdy = await client.system.getReadiness();
+    assert.equal(rdy.overall_status, "WARN");
+    assert.equal(mockFetch.calls[1].url, "http://127.0.0.1:8000/api/v1/system/readiness");
+  });
 });

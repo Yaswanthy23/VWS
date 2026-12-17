@@ -66,8 +66,28 @@ export interface VMResponse {
   guest_os: string;
   source_image_id?: number | null;
   disk_physical_bytes?: number | null;
+  ownership_status?: VMOwnershipStatus;
+  inventory_status?: VMInventoryStatus;
+  inventory_detail?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export type VMInventoryStatus =
+  | "available"
+  | "vmx_missing"
+  | "storage_unavailable"
+  | "permission_denied"
+  | "hypervisor_unavailable";
+
+export type VMOwnershipStatus =
+  | "PROTECTED_EXTERNAL"
+  | "VWS_MANAGED"
+  | "UNCLASSIFIED";
+
+export interface VMOwnershipUpdateRequest {
+  ownership_status: VMOwnershipStatus;
+  reason?: string | null;
 }
 
 export interface UpdateVMHardwareRequest {
@@ -85,6 +105,7 @@ export interface DiscoveredVM {
   status: VMStatus;
   is_registered: boolean;
   registered_vm_id?: number | null;
+  ownership_status?: VMOwnershipStatus;
 }
 
 export interface DiscoveryResponse {
@@ -354,6 +375,75 @@ export interface ProvisionVMResponse {
   started: boolean;
   start_error?: string | null;
   installation?: VMInstallationSummary | null;
+}
+
+// P7.2: Host Discovery & Deployment Readiness Types
+export interface StorageVolumeInfo {
+  mount: string;
+  filesystem?: string | null;
+  total_gb: number;
+  free_gb: number;
+  used_percent: number;
+}
+
+export interface VMwareServiceInfo {
+  name: string;
+  display_name: string;
+  status: string;
+}
+
+export interface VMwareInstallInfo {
+  installed: boolean;
+  install_dir?: string | null;
+  version?: string | null;
+  vmrun_path?: string | null;
+  vdiskmanager_path?: string | null;
+  services: VMwareServiceInfo[];
+}
+
+export interface NetworkAdapterInfo {
+  name: string;
+  description: string;
+  adapter_type: string;
+  status: string;
+  is_vmware_vmnet: boolean;
+  ipv4_addresses: string[];
+}
+
+export interface HostInventoryResponse {
+  os_name: string;
+  os_version: string;
+  os_edition?: string | null;
+  architecture: string;
+  hostname: string;
+  cpu_model?: string | null;
+  cpu_physical_cores?: number | null;
+  cpu_logical_processors: number;
+  cpu_utilization_percent?: number | null;
+  memory_total_mb: number;
+  memory_available_mb: number;
+  memory_utilization_percent: number;
+  storage_volumes: StorageVolumeInfo[];
+  vmware: VMwareInstallInfo;
+  network_adapters: NetworkAdapterInfo[];
+  collected_at: string;
+}
+
+export type ReadinessStatus = "PASS" | "WARN" | "FAIL";
+
+export interface ReadinessCheckItem {
+  id: string;
+  status: ReadinessStatus;
+  message: string;
+  remediation?: string | null;
+  blocks_operations: boolean;
+}
+
+export interface ReadinessReportResponse {
+  overall_status: ReadinessStatus;
+  can_run_vm_operations: boolean;
+  checks: ReadinessCheckItem[];
+  checked_at: string;
 }
 
 /**

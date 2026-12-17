@@ -22,6 +22,7 @@ from app.core.exceptions import (
     ConfirmationRequiredError,
     VMAlreadyRunningError,
     VMNotRunningError,
+    OwnershipProtectionError,
 )
 from app.core.logging import setup_logging, logger
 
@@ -46,16 +47,33 @@ async def lifespan(app: FastAPI):
                 require_credentials=False,
             )
 
-    # P5.5 / P6.3.8: Initialize installation orchestrator & image builder via shared runtime helper
+    # P5.5 / P6.3.8 / P7.2: Initialize installation orchestrator & image builder safely.
+    # Missing VMware must not crash the FastAPI app; VM operations will return 503 until configured.
     from app.services.worker_runtime import (
         initialize_worker_runtime,
         recover_worker_runtime,
         shutdown_worker_runtime,
     )
 
-    initialize_worker_runtime()
-    await recover_worker_runtime()
-    logger.info("Installation orchestrator & image builder initialized.")
+    try:
+        initialize_worker_runtime()
+        await recover_worker_runtime()
+        logger.info("Installation orchestrator & image builder initialized.")
+    except HypervisorNotFoundError as exc:
+        logger.warning(
+            "VMware Workstation not available at startup (%s). "
+            "VMware-dependent background workers were not started; VM operations are disabled.",
+            exc.message,
+        )
+
+    if not (settings.ENCRYPTION_KEY or "").strip():
+        logger.warning("ENCRYPTION_KEY is not configured; SSH credential operations will fail until configured.")
+    if not (settings.AUTH_SECRET_KEY or "").strip():
+        logger.warning("AUTH_SECRET_KEY is not configured; user login/JWT issuance will fail until configured.")
+    if settings.DEBUG:
+        logger.warning("DEBUG mode is enabled; set DEBUG=false in backend/.env for production deployments.")
+    if settings.INITIAL_ADMIN_PASSWORD == "AdminPassword2026!":
+        logger.warning("Default INITIAL_ADMIN_PASSWORD detected in configuration; rotate and clear after initial bootstrap.")
 
     yield
 
@@ -73,12 +91,15 @@ app = FastAPI(
     description="FastAPI Backend for VMware Workstation VM lifecycle management",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url="/docs" if settings.DEBUG else None,
+    redoc_url="/redoc" if settings.DEBUG else None,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
 )
 
-# CORS configuration (reflects request origin so HttpOnly session cookies work across LAN/localhost)
+# CORS configuration (explicit origins only — never wildcard with credentials)
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://.*",
+    allow_origins=settings.ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -146,6 +167,14 @@ async def vm_in_progress_handler(request: Request, exc: VMOperationInProgressErr
     return JSONResponse(
         status_code=status.HTTP_409_CONFLICT,
         content={"error": "VMOperationInProgress", "message": exc.message, "details": exc.details},
+    )
+
+
+@app.exception_handler(OwnershipProtectionError)
+async def ownership_protection_handler(request: Request, exc: OwnershipProtectionError):
+    return JSONResponse(
+        status_code=status.HTTP_403_FORBIDDEN,
+        content={"error": "OwnershipProtectionError", "message": exc.message, "details": exc.details},
     )
 
 

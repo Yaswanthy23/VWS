@@ -31,6 +31,11 @@ class AuthorizationError(MiniCloudException):
     pass
 
 
+class OwnershipProtectionError(AuthorizationError):
+    """Raised when an operation is blocked because a VM is not VWS_MANAGED."""
+    pass
+
+
 
 class SecurityValidationError(ValidationError):
     """Raised when an input or path fails security validation."""
