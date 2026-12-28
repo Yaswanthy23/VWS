@@ -132,6 +132,23 @@ class Settings(BaseSettings):
     DCR_RATE_LIMIT_MAX: int = 10
     DCR_RATE_LIMIT_WINDOW_SECONDS: int = 300
 
+    # Database Retention, SQLite Maintenance & Log Rotation
+    RETENTION_ENABLED: bool = True
+    RETENTION_INTERVAL_HOURS: int = 24
+    RETENTION_INITIAL_DELAY_SECONDS: int = 300
+    RETENTION_BATCH_SIZE: int = 500
+    RETENTION_SESSION_DAYS: int = 7
+    RETENTION_LOGIN_ATTEMPT_DAYS: int = 7
+    RETENTION_OAUTH_CODE_HOURS: int = 24
+    RETENTION_OAUTH_REFRESH_TOKEN_DAYS: int = 30
+    RETENTION_AUDIT_ONLINE_DAYS: int = 90
+    RETENTION_AUDIT_ARCHIVE_DIR: Path = Path("data/audit_archives")
+    SQLITE_WAL_ENABLED: bool = True
+    SQLITE_BUSY_TIMEOUT_MS: int = 5000
+    LOG_FILE_PATH: Optional[Path] = None
+    LOG_MAX_BYTES: int = 10 * 1024 * 1024
+    LOG_BACKUP_COUNT: int = 5
+
     model_config = SettingsConfigDict(
         env_file=(".env", str(Path(__file__).resolve().parent.parent.parent / ".env")),
         env_file_encoding="utf-8",

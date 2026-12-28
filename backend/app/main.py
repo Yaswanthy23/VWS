@@ -44,7 +44,12 @@ from app.core.logging import setup_logging, logger
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
-    setup_logging(debug=settings.DEBUG)
+    setup_logging(
+        debug=settings.DEBUG,
+        log_file=settings.LOG_FILE_PATH,
+        max_bytes=settings.LOG_MAX_BYTES,
+        backup_count=settings.LOG_BACKUP_COUNT,
+    )
     logger.info("Initializing MiniCloud Remote VM Console backend...")
     init_db()
     logger.info("Database initialized. Allowed VM directories: %s", settings.ALLOWED_VM_DIRECTORIES)
@@ -89,9 +94,17 @@ async def lifespan(app: FastAPI):
     if settings.INITIAL_ADMIN_PASSWORD == "AdminPassword2026!":
         logger.warning("Default INITIAL_ADMIN_PASSWORD detected in configuration; rotate and clear after initial bootstrap.")
 
+    from app.services.retention_scheduler import retention_scheduler
+
+    if settings.RETENTION_ENABLED:
+        await retention_scheduler.start()
+    else:
+        logger.info("[retention] Periodic database retention is disabled via RETENTION_ENABLED=false.")
+
     yield
 
     # Shutdown
+    await retention_scheduler.stop()
     logger.info("Shutting down MiniCloud backend. Cancelling installation & image build tasks...")
     await shutdown_worker_runtime()
     logger.info("Closing active terminal sessions...")

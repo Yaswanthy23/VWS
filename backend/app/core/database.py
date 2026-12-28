@@ -8,10 +8,12 @@ from app.core.exceptions import MigrationError
 
 @event.listens_for(Engine, "connect")
 def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
-    """Ensure SQLite enforces foreign key constraints (including ON DELETE RESTRICT) on every connection."""
+    """Ensure SQLite enforces foreign key constraints and busy_timeout on every connection."""
     if dbapi_connection.__class__.__module__.startswith("sqlite3"):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        busy_ms = max(0, int(getattr(settings, "SQLITE_BUSY_TIMEOUT_MS", 5000)))
+        cursor.execute(f"PRAGMA busy_timeout={busy_ms}")
         cursor.close()
 
 # Resolve SQLite path deterministically relative to APP_DATA_DIR / backend root (never Path.cwd())
@@ -226,6 +228,29 @@ def migrate_db(target_engine=None):
                 conn.execute(
                     text("CREATE INDEX IF NOT EXISTS ix_oauth_refresh_tokens_session ON oauth_refresh_tokens(session_id);")
                 )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_oauth_refresh_tokens_revoked_at ON oauth_refresh_tokens(revoked_at);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_oauth_refresh_tokens_rotated_at ON oauth_refresh_tokens(rotated_at);")
+                )
+
+            # Retention-supporting indexes for sessions, login attempts, and OAuth auth codes
+            if sessions_table_check:
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_user_sessions_revoked_at ON user_sessions(revoked_at);")
+                )
+            if attempts_table_check:
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_login_attempts_last_attempt_at ON login_attempts(last_attempt_at);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_login_attempts_blocked_until ON login_attempts(blocked_until);")
+                )
+            if mcp_codes_table_check:
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_mcp_auth_codes_used_at ON mcp_auth_codes(used_at);")
+                )
 
             # Idempotent: add source_image_id column to vms if missing
             vms_cols = {
@@ -362,4 +387,9 @@ def init_db(target_engine=None):
     """Create all tables and apply idempotent migrations."""
     eng = target_engine or engine
     Base.metadata.create_all(bind=eng)
+    if str(eng.url).startswith("sqlite") and ":memory:" not in str(eng.url) and getattr(settings, "SQLITE_WAL_ENABLED", True):
+        with eng.connect() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL;"))
+            conn.execute(text("PRAGMA synchronous=NORMAL;"))
+            conn.commit()
     migrate_db(target_engine=eng)
