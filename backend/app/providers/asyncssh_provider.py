@@ -1,11 +1,12 @@
 import asyncio
+import shlex
 import time
-from typing import Optional
+from typing import Optional, Tuple
 import asyncssh
 
 from app.core.ssh_security import get_known_hosts_file_path
 from app.models.domain import SSHAuthType, SSHTestConnectionResponse
-from app.providers.base_ssh import BaseSSHProvider, BaseSSHSession
+from app.providers.base_ssh import BaseSSHProvider, BaseSSHSession, SSHExecResult
 
 
 class AsyncSSHSession(BaseSSHSession):
@@ -224,3 +225,132 @@ class AsyncSSHProvider(BaseSSHProvider):
             encoding=None,
         )
         return AsyncSSHSession(conn, process)
+
+    @staticmethod
+    def _build_remote_command(
+        command: str,
+        working_dir: Optional[str] = None,
+        sudo: bool = False,
+    ) -> str:
+        inner = command
+        if working_dir:
+            inner = f"cd {shlex.quote(working_dir)} && {command}"
+        if sudo:
+            return f"sudo -S -p '' -- sh -lc {shlex.quote(inner)}"
+        return f"sh -lc {shlex.quote(inner)}"
+
+    @staticmethod
+    async def _read_bounded_stream(stream, max_bytes: int) -> Tuple[str, bool]:
+        chunks = []
+        total = 0
+        truncated = False
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk_bytes = chunk.encode("utf-8", errors="replace")
+            else:
+                chunk_bytes = chunk
+            if total < max_bytes:
+                remaining = max_bytes - total
+                if len(chunk_bytes) > remaining:
+                    chunks.append(chunk_bytes[:remaining])
+                    total += remaining
+                    truncated = True
+                else:
+                    chunks.append(chunk_bytes)
+                    total += len(chunk_bytes)
+            else:
+                truncated = True
+        return b"".join(chunks).decode("utf-8", errors="replace"), truncated
+
+    async def exec_command(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        auth_type: SSHAuthType,
+        secret: str,
+        command: str,
+        passphrase: Optional[str] = None,
+        working_dir: Optional[str] = None,
+        sudo: bool = False,
+        connect_timeout: int = 10,
+        command_timeout: int = 30,
+        max_output_bytes: int = 65536,
+    ) -> SSHExecResult:
+        client_keys = None
+        password = None
+
+        if auth_type == SSHAuthType.PASSWORD:
+            password = secret
+        elif auth_type == SSHAuthType.PRIVATE_KEY:
+            client_keys = self._prepare_client_keys(auth_type, secret, passphrase)
+
+        conn = await asyncio.wait_for(
+            asyncssh.connect(
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                client_keys=client_keys,
+                known_hosts=self._known_hosts_path,
+                login_timeout=connect_timeout,
+            ),
+            timeout=connect_timeout + 2,
+        )
+
+        remote_cmd = self._build_remote_command(command=command, working_dir=working_dir, sudo=sudo)
+        process = None
+        try:
+            process = await conn.create_process(remote_cmd, encoding=None)
+            if sudo and auth_type == SSHAuthType.PASSWORD and secret:
+                process.stdin.write((secret + "\n").encode("utf-8"))
+            process.stdin.write_eof()
+
+            async def _run_and_collect() -> Tuple[int, str, bool, str, bool]:
+                (out_text, out_trunc), (err_text, err_trunc), _ = await asyncio.gather(
+                    self._read_bounded_stream(process.stdout, max_output_bytes),
+                    self._read_bounded_stream(process.stderr, max_output_bytes),
+                    process.wait(),
+                )
+                code = process.exit_status if process.exit_status is not None else -1
+                return code, out_text, out_trunc, err_text, err_trunc
+
+            try:
+                code, out_text, out_trunc, err_text, err_trunc = await asyncio.wait_for(
+                    _run_and_collect(),
+                    timeout=command_timeout,
+                )
+                return SSHExecResult(
+                    exit_code=code,
+                    stdout=out_text,
+                    stderr=err_text,
+                    stdout_truncated=out_trunc,
+                    stderr_truncated=err_trunc,
+                    timed_out=False,
+                )
+            except asyncio.TimeoutError:
+                try:
+                    process.terminate()
+                    await asyncio.wait_for(process.wait(), timeout=1.0)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                return SSHExecResult(
+                    exit_code=-1,
+                    stdout="",
+                    stderr=f"Command execution timed out after {command_timeout} seconds.",
+                    stdout_truncated=False,
+                    stderr_truncated=False,
+                    timed_out=True,
+                )
+        finally:
+            try:
+                conn.close()
+                await asyncio.wait_for(conn.wait_closed(), timeout=1.0)
+            except Exception:
+                pass

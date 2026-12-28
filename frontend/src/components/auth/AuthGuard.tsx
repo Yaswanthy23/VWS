@@ -4,6 +4,7 @@ import React, { useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { RefreshCw } from "lucide-react";
 import { useAuth } from "@/lib/AuthContext";
+import { isSafeReturnPath } from "@/lib/mcpOAuth";
 import { Header } from "@/components/layout/Header";
 import { Sidebar } from "@/components/layout/Sidebar";
 
@@ -18,11 +19,25 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (isBootstrapping) return;
     if (!isLoginPage && !isAuthenticated) {
+      if (pathname === "/mcp-authorize" && typeof window !== "undefined") {
+        const fullTarget = `${pathname}${window.location.search}`;
+        if (isSafeReturnPath(fullTarget)) {
+          router.replace(`/login?next=${encodeURIComponent(fullTarget)}`);
+          return;
+        }
+      }
       router.replace("/login");
     } else if (isLoginPage && isAuthenticated) {
+      if (typeof window !== "undefined") {
+        const nextParam = new URLSearchParams(window.location.search).get("next");
+        if (isSafeReturnPath(nextParam)) {
+          router.replace(nextParam);
+          return;
+        }
+      }
       router.replace("/");
     }
-  }, [isBootstrapping, isLoginPage, isAuthenticated, router]);
+  }, [isBootstrapping, isLoginPage, isAuthenticated, pathname, router]);
 
   if (isBootstrapping) {
     return (

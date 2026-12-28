@@ -7,9 +7,12 @@ Provides:
 - POST /api/v1/auth/logout: Revokes the active session in SQLite.
 """
 
+from datetime import datetime, timezone
 from typing import Any, Dict, List
+from urllib.parse import parse_qs, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -21,7 +24,27 @@ from app.core.exceptions import AuthenticationError
 from app.core.logging import logger
 from app.core.password import verify_password
 from app.core.token_service import create_access_token, verify_access_token
-from app.models.orm import UserRecord
+from app.models.orm import OAuthRefreshTokenRecord, UserRecord
+from app.models.domain import (
+    DCRRegisterRequest,
+    DCRRegisterResponse,
+    MCPAuthorizeRequest,
+    MCPAuthorizeResponse,
+    MCPTokenExchangeRequest,
+    OAuthClientInfoResponse,
+)
+from app.services.mcp_oauth_service import (
+    MCP_OAUTH_SCOPE,
+    exchange_authorization_code,
+    get_registered_client,
+    issue_authorization_code,
+    register_dynamic_client,
+    resolve_mcp_resource,
+    resolve_oauth_issuer,
+    validate_client_redirect_uri,
+    validate_code_challenge,
+    validate_resource_parameter,
+)
 from app.services.rate_limit_service import (
     check_rate_limit,
     record_failed_attempt,
@@ -32,7 +55,7 @@ from app.services.session_service import create_session, revoke_session, validat
 router = APIRouter()
 
 # Constant-time dummy hash used for invalid users to mitigate timing attacks / user enumeration
-_DUMMY_ARGON2_HASH = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQxMjM0NTY3OA$qW3j7r6l9qK1eW5zT3b9nA"
+_DUMMY_ARGON2_HASH = "$argon2id$v=19$m=65536,t=3,p=4$sXl6MMqRfwcLE6Cf+7nk6w$bmH3TKeJE+YP8ef9xkDtC0KUM5wlZi7tqy8g9TiwQAA"
 
 
 # ------------------------------------------------------------------------------
@@ -242,5 +265,128 @@ async def logout(
     """
     token_id = auth_ctx.session.token_id
     revoke_session(db, token_id)
+    db.query(OAuthRefreshTokenRecord).filter(
+        OAuthRefreshTokenRecord.session_id == auth_ctx.session.id,
+        OAuthRefreshTokenRecord.revoked_at.is_(None),
+    ).update({"revoked_at": datetime.now(timezone.utc)}, synchronize_session=False)
+    db.commit()
     response.delete_cookie(key="vws_session", path="/")
     return {"message": "Logged out successfully"}
+
+
+def _resolve_authenticated_user_for_authorize(request: Request, db: Session) -> UserRecord:
+    """Authenticate caller via Bearer header or HttpOnly vws_session cookie + CSRF check."""
+    auth_header = request.headers.get("Authorization")
+    token: str | None = None
+    via_cookie = False
+
+    if auth_header and auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+    else:
+        token = request.cookies.get("vws_session")
+        via_cookie = True
+
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required to authorize MCP access.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if via_cookie:
+        has_csrf_header = (
+            request.headers.get("X-Requested-With") == "XMLHttpRequest"
+            or request.headers.get("X-VWS-CSRF") == "1"
+        )
+        origin = request.headers.get("Origin")
+        if not has_csrf_header or (origin and origin not in settings.ALLOWED_ORIGINS):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF validation failed for MCP authorization request.",
+            )
+
+    try:
+        payload = verify_access_token(token)
+        _, user = validate_session(db, payload.get("jti"))
+        return user
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+@router.get("/mcp/client-info", response_model=OAuthClientInfoResponse)
+async def mcp_client_info(
+    client_id: str,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return registered public client display metadata for the consent UI."""
+    client = get_registered_client(db, client_id)
+    return {
+        "client_id": client.client_id,
+        "client_name": client.client_name,
+        "scope": client.scope,
+    }
+
+
+@router.post("/mcp/authorize", response_model=MCPAuthorizeResponse)
+async def mcp_authorize(
+    request: Request,
+    body: MCPAuthorizeRequest,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Issues a single-use 60s PKCE authorization code after explicit user consent."""
+    user = _resolve_authenticated_user_for_authorize(request, db)
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    expected_res = resolve_mcp_resource(request)
+    return issue_authorization_code(
+        db=db,
+        user=user,
+        req=body,
+        client_ip=client_ip,
+        expected_resource=expected_res,
+    )
+
+
+@router.post("/mcp/token")
+async def mcp_token_exchange(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Exchanges a single-use authorization code + PKCE S256 verifier (or refresh_token)
+    for a VWS JWT. Supports both application/x-www-form-urlencoded and application/json.
+    """
+    content_type = (request.headers.get("Content-Type") or "").lower()
+    raw_bytes = await request.body()
+    if "application/x-www-form-urlencoded" in content_type:
+        parsed_form = parse_qs(raw_bytes.decode("utf-8"), keep_blank_values=False)
+        raw_data = {k: v[0] for k, v in parsed_form.items() if v}
+    else:
+        try:
+            raw_data = await request.json()
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid token request body.")
+
+    try:
+        body = MCPTokenExchangeRequest.model_validate(raw_data)
+    except PydanticValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    expected_res = resolve_mcp_resource(request)
+    try:
+        return exchange_authorization_code(
+            db=db,
+            req=body,
+            client_ip=client_ip,
+            expected_resource=expected_res,
+        )
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        )

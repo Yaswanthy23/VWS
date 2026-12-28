@@ -456,3 +456,90 @@ def test_legacy_static_tokens_remain_functional(client):
 
     resp_audit = client.get("/api/v1/audit/logs")
     assert resp_audit.status_code == 200
+
+
+# ==============================================================================
+# 6. SECURITY HARDENING TESTS (DUMMY HASH & FAIL-CLOSED UNKNOWN ROLE)
+# ==============================================================================
+
+def test_dummy_argon2_hash_matches_configured_parameters():
+    """Verify _DUMMY_ARGON2_HASH is a valid Argon2id hash matching current hasher parameters."""
+    from app.api.v1.auth import _DUMMY_ARGON2_HASH
+    from app.core.password import needs_rehash, verify_password
+
+    assert _DUMMY_ARGON2_HASH.startswith("$argon2id$v=19$m=65536,t=3,p=4$")
+    assert needs_rehash(_DUMMY_ARGON2_HASH) is False
+    assert verify_password("any-nonexistent-password", _DUMMY_ARGON2_HASH) is False
+
+
+def test_nonexistent_user_login_runs_dummy_verification_and_matches_error_message(
+    client, test_db_session, test_operator_user
+):
+    """Nonexistent user and wrong-password logins must return identical 401 messages and run dummy Argon2id verify."""
+    from app.api.v1.auth import _DUMMY_ARGON2_HASH
+    from app.core.password import verify_password
+
+    with patch("app.api.v1.auth.verify_password", wraps=verify_password) as mock_verify:
+        resp_missing = client.post(
+            "/api/v1/auth/login",
+            json={"username": "nonexistent_user_xyz", "password": "SomePassword123!"},
+            headers={},
+        )
+        assert mock_verify.call_count == 1
+        assert mock_verify.call_args[0][1] == _DUMMY_ARGON2_HASH
+
+    resp_wrong_pw = client.post(
+        "/api/v1/auth/login",
+        json={"username": "operator_bob", "password": "WrongPassword123!"},
+        headers={},
+    )
+
+    assert resp_missing.status_code == 401
+    assert resp_wrong_pw.status_code == 401
+    assert resp_missing.json()["detail"] == resp_wrong_pw.json()["detail"] == "Invalid username or password."
+
+
+def test_role_permissions_known_and_unknown_fail_closed():
+    """Unknown/empty roles must fail closed with empty permissions; admin/operator/viewer remain unchanged."""
+    from app.core.auth_context import get_role_permissions
+
+    assert get_role_permissions("admin") == {"*"}
+    assert get_role_permissions("operator") == {
+        "vm:read",
+        "vm:control",
+        "image:read",
+        "audit:read",
+        "ssh:credentials:read",
+        "ssh:credentials:write",
+        "ssh:test",
+        "terminal:ticket",
+    }
+    assert get_role_permissions("viewer") == {"vm:read", "image:read", "audit:read"}
+
+    for unknown in ("unknown", "superuser", "", "   ", None):
+        assert get_role_permissions(unknown) == set()
+
+
+def test_unknown_role_user_denied_on_protected_endpoint(client, test_db_session):
+    """A user with an unknown role in DB receives no permissions and gets 403 on vm:read endpoints."""
+    strange_user = UserRecord(
+        username="unknown_role_user",
+        password_hash=hash_password("StrangeRolePass2026!"),
+        role="unrecognized_role",
+        is_active=True,
+    )
+    test_db_session.add(strange_user)
+    test_db_session.commit()
+    test_db_session.refresh(strange_user)
+
+    login_resp = client.post(
+        "/api/v1/auth/login",
+        json={"username": "unknown_role_user", "password": "StrangeRolePass2026!"},
+        headers={},
+    )
+    assert login_resp.status_code == 200
+    assert login_resp.json()["user"]["permissions"] == []
+    token = login_resp.json()["access_token"]
+
+    vms_resp = client.get("/api/v1/vms", headers={"Authorization": f"Bearer {token}"})
+    assert vms_resp.status_code == 403

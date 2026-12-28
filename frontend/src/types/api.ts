@@ -455,3 +455,27 @@ export interface ApiErrorResponse {
   detail?: string | Array<{ loc?: (string | number)[]; msg: string; type?: string }>;
   details?: Record<string, unknown> | null;
 }
+
+export interface MCPAuthorizeRequest {
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  code_challenge_method: "S256";
+  state: string;
+  scope: string;
+  resource?: string;
+  consent: boolean;
+}
+
+export interface OAuthClientInfoResponse {
+  client_id: string;
+  client_name: string;
+  scope: string;
+}
+
+export interface MCPAuthorizeResponse {
+  code: string;
+  state: string;
+  redirect_to: string;
+  expires_in: number;
+}

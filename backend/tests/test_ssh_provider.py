@@ -2,7 +2,7 @@ import asyncio
 import pytest
 from app.api.deps import set_ssh_provider, get_ssh_provider
 from app.models.domain import SSHAuthType, SSHTestConnectionResponse
-from app.providers.base_ssh import BaseSSHProvider, BaseSSHSession
+from app.providers.base_ssh import BaseSSHProvider, BaseSSHSession, SSHExecResult
 
 
 class MockSSHSession(BaseSSHSession):
@@ -103,6 +103,25 @@ class MockSSHProvider(BaseSSHProvider):
         session.terminal_size = (cols, rows)
         self.last_session = session
         return session
+
+    async def exec_command(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        auth_type: SSHAuthType,
+        secret: str,
+        command: str,
+        passphrase=None,
+        working_dir=None,
+        sudo=False,
+        connect_timeout=10,
+        command_timeout=30,
+        max_output_bytes=65536,
+    ) -> SSHExecResult:
+        if self.mode != "success":
+            raise RuntimeError(f"Connection failed: {self.mode}")
+        return SSHExecResult(exit_code=0, stdout="", stderr="")
 
 
 @pytest.mark.asyncio

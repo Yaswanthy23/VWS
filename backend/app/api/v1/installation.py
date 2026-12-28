@@ -61,7 +61,7 @@ async def get_installation_status(
 )
 async def retry_failed_installation(
     vm_id: int,
-    auth_ctx: SessionAuthContext = Depends(require_permission("vm:start")),
+    auth_ctx: SessionAuthContext = Depends(require_permission("vm:control")),
     db: Session = Depends(get_db),
 ):
     """

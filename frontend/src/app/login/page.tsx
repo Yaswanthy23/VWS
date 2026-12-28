@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/Input";
 import { Button } from "@/components/ui/Button";
 import { Alert } from "@/components/ui/Alert";
 import { ApiError } from "@/lib/api/client";
+import { isSafeReturnPath } from "@/lib/mcpOAuth";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -39,7 +40,11 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await login({ username: cleanUsername, password });
-      router.replace("/");
+      const nextParam =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("next")
+          : null;
+      router.replace(isSafeReturnPath(nextParam) ? nextParam : "/");
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         if (err.status === 401) {

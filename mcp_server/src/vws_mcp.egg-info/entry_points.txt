@@ -1,0 +1,2 @@
+[console_scripts]
+vws-mcp = vws_mcp.server:main

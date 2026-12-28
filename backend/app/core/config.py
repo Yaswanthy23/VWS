@@ -125,6 +125,13 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 900  # 15 minutes
     LOGIN_RATE_LIMIT_LOCKOUT_SECONDS: int = 900  # 15 minutes
 
+    # Phase E: Remote Antigravity OAuth 2.1 + DCR
+    OAUTH_ISSUER_URL: Optional[str] = None
+    MCP_RESOURCE_URL: Optional[str] = None
+    OAUTH_REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    DCR_RATE_LIMIT_MAX: int = 10
+    DCR_RATE_LIMIT_WINDOW_SECONDS: int = 300
+
     model_config = SettingsConfigDict(
         env_file=(".env", str(Path(__file__).resolve().parent.parent.parent / ".env")),
         env_file_encoding="utf-8",

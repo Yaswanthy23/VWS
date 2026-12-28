@@ -1,6 +1,19 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Optional
 from app.models.domain import SSHAuthType, SSHTestConnectionResponse
+
+
+@dataclass(frozen=True)
+class SSHExecResult:
+    """Result of a bounded, non-interactive SSH command execution."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    timed_out: bool = False
 
 
 class BaseSSHSession(ABC):
@@ -68,5 +81,26 @@ class BaseSSHProvider(ABC):
     ) -> BaseSSHSession:
         """
         Opens an interactive SSH session with an allocated PTY.
+        """
+        pass
+
+    @abstractmethod
+    async def exec_command(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        auth_type: SSHAuthType,
+        secret: str,
+        command: str,
+        passphrase: Optional[str] = None,
+        working_dir: Optional[str] = None,
+        sudo: bool = False,
+        connect_timeout: int = 10,
+        command_timeout: int = 30,
+        max_output_bytes: int = 65536,
+    ) -> SSHExecResult:
+        """
+        Executes a non-interactive command with bounded output and timeout cleanup.
         """
         pass

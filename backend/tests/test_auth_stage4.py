@@ -8,7 +8,7 @@ from app.core.password import hash_password
 from app.core.token_service import create_access_token
 from app.models.domain import UserRole
 from app.models.orm import UserRecord, VMRecord
-from app.providers.base_ssh import BaseSSHProvider, BaseSSHSession
+from app.providers.base_ssh import BaseSSHProvider, BaseSSHSession, SSHExecResult
 from app.api.deps import set_ssh_provider
 from app.services.session_service import create_session, revoke_session
 
@@ -29,6 +29,9 @@ class MockSSHProvider(BaseSSHProvider):
             @property
             def is_closed(self) -> bool: return self._closed
         return DummySession()
+
+    async def exec_command(self, host, port, username, auth_type, secret, command, passphrase=None, working_dir=None, sudo=False, connect_timeout=10, command_timeout=30, max_output_bytes=65536):
+        return SSHExecResult(exit_code=0, stdout="", stderr="")
 
 
 @pytest.fixture

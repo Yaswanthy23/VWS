@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import Enum
-from typing import Optional, List
+from typing import Literal, Optional, List
 from pydantic import BaseModel, Field, ConfigDict
 
 
@@ -47,6 +47,7 @@ class SSHAuthType(str, Enum):
 class UserRole(str, Enum):
     ADMIN = "admin"
     OPERATOR = "operator"
+    AI_OPERATOR = "ai_operator"
     VIEWER = "viewer"
 
 
@@ -202,6 +203,90 @@ class SSHTestConnectionResponse(BaseModel):
     port: int
     latency_ms: Optional[float] = None
     server_banner: Optional[str] = None
+
+
+class SSHExecRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=4096, description="Shell command to execute inside the guest VM")
+    working_dir: Optional[str] = Field(default=None, max_length=512, description="Optional absolute POSIX working directory")
+    timeout_seconds: int = Field(default=30, ge=1, le=300, description="Execution timeout in seconds")
+    max_output_bytes: int = Field(default=65536, ge=1024, le=262144, description="Maximum captured bytes per stream (stdout/stderr)")
+    sudo: bool = Field(default=False, description="Run command with sudo privileges")
+    confirm: bool = Field(default=False, description="Explicit confirmation required for sudo or destructive commands")
+    host: Optional[str] = Field(default=None, max_length=255, description="Optional host override")
+
+
+class SSHExecResponse(BaseModel):
+    vm_id: int
+    host: str
+    port: int
+    username: str
+    exit_code: int
+    stdout: str
+    stderr: str
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    timed_out: bool = False
+    duration_ms: float
+
+
+class MCPAuthorizeRequest(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=96)
+    redirect_uri: str = Field(..., min_length=1, max_length=255)
+    code_challenge: str = Field(..., min_length=43, max_length=128)
+    code_challenge_method: Literal["S256"] = "S256"
+    state: str = Field(..., min_length=8, max_length=256)
+    scope: str = Field(default="vws:mcp", min_length=1, max_length=64)
+    resource: Optional[str] = Field(default=None, max_length=512)
+    consent: bool = Field(default=False)
+
+    def __repr__(self) -> str:
+        return f"MCPAuthorizeRequest(client_id={self.client_id!r}, redirect_uri={self.redirect_uri!r}, consent={self.consent})"
+
+
+class MCPAuthorizeResponse(BaseModel):
+    code: str
+    state: str
+    redirect_to: str
+    expires_in: int
+
+
+class MCPTokenExchangeRequest(BaseModel):
+    grant_type: Literal["authorization_code", "refresh_token"] = "authorization_code"
+    client_id: str = Field(..., min_length=1, max_length=96)
+    code: Optional[str] = Field(default=None, min_length=16, max_length=256)
+    code_verifier: Optional[str] = Field(default=None, min_length=43, max_length=128)
+    redirect_uri: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    refresh_token: Optional[str] = Field(default=None, min_length=16, max_length=256)
+    resource: Optional[str] = Field(default=None, max_length=512)
+
+    def __repr__(self) -> str:
+        return f"MCPTokenExchangeRequest(grant_type={self.grant_type!r}, client_id={self.client_id!r}, code='***', refresh_token='***')"
+
+
+class DCRRegisterRequest(BaseModel):
+    client_name: str = Field(..., min_length=1, max_length=120)
+    redirect_uris: List[str] = Field(..., min_length=1, max_length=5)
+    grant_types: List[str] = Field(default_factory=lambda: ["authorization_code", "refresh_token"])
+    response_types: List[str] = Field(default_factory=lambda: ["code"])
+    token_endpoint_auth_method: str = Field(default="none")
+    scope: Optional[str] = Field(default="vws:mcp", max_length=64)
+
+
+class DCRRegisterResponse(BaseModel):
+    client_id: str
+    client_name: str
+    redirect_uris: List[str]
+    grant_types: List[str]
+    response_types: List[str]
+    token_endpoint_auth_method: str
+    scope: str
+    client_id_issued_at: int
+
+
+class OAuthClientInfoResponse(BaseModel):
+    client_id: str
+    client_name: str
+    scope: str
 
 
 class TerminalTicketResponse(BaseModel):

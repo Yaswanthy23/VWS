@@ -10,6 +10,8 @@ from app.core.auth_context import SessionAuthContext
 from app.models.domain import (
     VMCredentialCreateRequest,
     VMCredentialResponse,
+    SSHExecRequest,
+    SSHExecResponse,
     SSHTestConnectionRequest,
     SSHTestConnectionResponse,
 )
@@ -107,6 +109,26 @@ async def trust_host_key(
 ):
     return await terminal_service.trust_host_key(
         vm_id=id,
+        user_id=str(auth_ctx.user.id),
+        client_ip=client_ip,
+    )
+
+
+@router.post(
+    "/{id}/ssh/exec",
+    response_model=SSHExecResponse,
+    summary="Execute a bounded non-interactive command inside a VWS-managed VM",
+)
+async def exec_guest_command(
+    id: int = Path(..., description="VM ID", ge=1),
+    payload: SSHExecRequest = ...,
+    client_ip: str = Depends(get_client_ip),
+    auth_ctx: SessionAuthContext = Depends(require_permission("vm:exec")),
+    terminal_service: TerminalService = Depends(get_terminal_service),
+):
+    return await terminal_service.exec_guest_command(
+        vm_id=id,
+        req=payload,
         user_id=str(auth_ctx.user.id),
         client_ip=client_ip,
     )

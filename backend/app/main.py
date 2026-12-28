@@ -1,10 +1,24 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, status
+from urllib.parse import urlencode
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy.orm import Session
 
+from app.api.deps import get_db
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.models.domain import DCRRegisterRequest, DCRRegisterResponse
+from app.services.mcp_oauth_service import (
+    MCP_OAUTH_SCOPE,
+    get_registered_client,
+    register_dynamic_client,
+    resolve_mcp_resource,
+    resolve_oauth_issuer,
+    validate_client_redirect_uri,
+    validate_code_challenge,
+    validate_resource_parameter,
+)
 from app.core.database import init_db
 from app.core.exceptions import (
     NotFoundError,
@@ -241,3 +255,85 @@ app.include_router(api_router, prefix="/api")
 @app.get("/health", tags=["Health"])
 async def health_check():
     return {"status": "ok", "app": "mini-cloud-backend", "version": "0.1.0"}
+
+
+@app.get("/.well-known/oauth-protected-resource", tags=["OAuth Metadata"])
+async def oauth_protected_resource_metadata(request: Request):
+    issuer = resolve_oauth_issuer(request)
+    resource = resolve_mcp_resource(request)
+    return {
+        "resource": resource,
+        "authorization_servers": [issuer],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": [MCP_OAUTH_SCOPE],
+    }
+
+
+@app.get("/.well-known/oauth-authorization-server", tags=["OAuth Metadata"])
+async def oauth_authorization_server_metadata(request: Request):
+    issuer = resolve_oauth_issuer(request)
+    return {
+        "issuer": issuer,
+        "authorization_endpoint": f"{issuer}/oauth/authorize",
+        "token_endpoint": f"{issuer}/api/v1/auth/mcp/token",
+        "registration_endpoint": f"{issuer}/oauth/register",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": [MCP_OAUTH_SCOPE],
+    }
+
+
+@app.post("/oauth/register", response_model=DCRRegisterResponse, status_code=status.HTTP_201_CREATED, tags=["OAuth DCR"])
+async def oauth_dynamic_client_register(
+    request: Request,
+    body: DCRRegisterRequest,
+    db: Session = Depends(get_db),
+):
+    """RFC 7591 Dynamic Client Registration for public Antigravity PKCE clients."""
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    return register_dynamic_client(db=db, req=body, client_ip=client_ip)
+
+
+@app.get("/oauth/authorize", tags=["OAuth Authorization"])
+async def oauth_authorize_redirect(
+    request: Request,
+    response_type: str,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    code_challenge: str,
+    code_challenge_method: str = "S256",
+    resource: str | None = None,
+    scope: str = MCP_OAUTH_SCOPE,
+    db: Session = Depends(get_db),
+):
+    """Standard OAuth 2.1 GET authorization endpoint redirecting to /mcp-authorize consent UI."""
+    if response_type != "code":
+        return JSONResponse(status_code=400, content={"error": "unsupported_response_type", "message": "response_type must be 'code'."})
+    if code_challenge_method != "S256":
+        return JSONResponse(status_code=400, content={"error": "invalid_request", "message": "code_challenge_method must be 'S256'."})
+    if not state or len(state) < 8 or len(state) > 256:
+        return JSONResponse(status_code=400, content={"error": "invalid_request", "message": "state must be 8..256 characters."})
+    clean_scope = (scope or MCP_OAUTH_SCOPE).strip()
+    if clean_scope != MCP_OAUTH_SCOPE:
+        return JSONResponse(status_code=400, content={"error": "invalid_scope", "message": f"Only scope '{MCP_OAUTH_SCOPE}' is permitted."})
+
+    client = get_registered_client(db, client_id)
+    validated_redirect = validate_client_redirect_uri(client, redirect_uri)
+    validated_challenge = validate_code_challenge(code_challenge)
+    validated_resource = validate_resource_parameter(resource, resolve_mcp_resource(request))
+
+    params = {
+        "client_id": client.client_id,
+        "redirect_uri": validated_redirect,
+        "code_challenge": validated_challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+        "scope": clean_scope,
+    }
+    if validated_resource:
+        params["resource"] = validated_resource
+
+    return RedirectResponse(url=f"/mcp-authorize?{urlencode(params)}", status_code=status.HTTP_302_FOUND)

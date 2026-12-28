@@ -23,6 +23,16 @@ ROLE_PERMISSIONS: Dict[str, Set[str]] = {
         "ssh:test",
         "terminal:ticket",
     },
+    "ai_operator": {
+        "vm:read",
+        "vm:control",
+        "vm:create",
+        "vm:register",
+        "vm:exec",
+        "image:read",
+        "audit:read",
+        "system:read",
+    },
     "viewer": {
         "vm:read",
         "image:read",
@@ -35,9 +45,10 @@ def get_role_permissions(role: str) -> Set[str]:
     """
     Returns the authoritative set of permissions for a given role name.
     Derived purely from backend configuration, never from client input or token claims.
+    Fails closed (returns an empty permission set) for unknown or empty roles.
     """
     clean_role = (role or "").strip().lower()
-    return set(ROLE_PERMISSIONS.get(clean_role, {"vm:read"}))
+    return set(ROLE_PERMISSIONS.get(clean_role, set()))
 
 
 @dataclass

@@ -1,0 +1,17 @@
+https://10.50.64.248 {
+    tls C:/mini-cloud/certs/vws.lan.pem C:/mini-cloud/certs/vws.lan-key.pem
+
+    @mcp path /mcp /mcp/*
+    handle @mcp {
+        reverse_proxy 127.0.0.1:8001
+    }
+
+    @backend path /api/* /.well-known/* /oauth/*
+    handle @backend {
+        reverse_proxy 127.0.0.1:8000
+    }
+
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}

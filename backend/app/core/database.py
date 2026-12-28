@@ -172,6 +172,61 @@ def migrate_db(target_engine=None):
                     text("CREATE UNIQUE INDEX IF NOT EXISTS uq_login_attempts_key ON login_attempts(key);")
                 )
 
+            # Check if mcp_auth_codes table exists, ensure indexes and resource column
+            mcp_codes_table_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='mcp_auth_codes';")
+            ).scalar()
+            if mcp_codes_table_check:
+                mcp_code_cols = {
+                    row[1].lower()
+                    for row in conn.execute(text("PRAGMA table_info(mcp_auth_codes);")).fetchall()
+                }
+                if "resource" not in mcp_code_cols:
+                    conn.execute(text("ALTER TABLE mcp_auth_codes ADD COLUMN resource VARCHAR(512);"))
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_mcp_auth_codes_code_hash ON mcp_auth_codes(code_hash);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_mcp_auth_codes_user_id ON mcp_auth_codes(user_id);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_mcp_auth_codes_expires_at ON mcp_auth_codes(expires_at);")
+                )
+
+            # Ensure oauth_clients indexes and default vws-mcp-bridge client
+            oauth_clients_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='oauth_clients';")
+            ).scalar()
+            if oauth_clients_check:
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_oauth_clients_client_id ON oauth_clients(client_id);")
+                )
+                existing_bridge = conn.execute(
+                    text("SELECT count(*) FROM oauth_clients WHERE client_id = 'vws-mcp-bridge';")
+                ).scalar()
+                if not existing_bridge:
+                    conn.execute(
+                        text(
+                            "INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, scope, is_active, created_at) "
+                            "VALUES ('vws-mcp-bridge', 'VWS Local MCP Bridge', '[\"http://127.0.0.1/callback\"]', '[\"authorization_code\", \"refresh_token\"]', '[\"code\"]', 'none', 'vws:mcp', 1, CURRENT_TIMESTAMP);"
+                        )
+                    )
+
+            # Ensure oauth_refresh_tokens indexes
+            refresh_tokens_check = conn.execute(
+                text("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='oauth_refresh_tokens';")
+            ).scalar()
+            if refresh_tokens_check:
+                conn.execute(
+                    text("CREATE UNIQUE INDEX IF NOT EXISTS uq_oauth_refresh_tokens_hash ON oauth_refresh_tokens(token_hash);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_oauth_refresh_tokens_family ON oauth_refresh_tokens(family_id);")
+                )
+                conn.execute(
+                    text("CREATE INDEX IF NOT EXISTS ix_oauth_refresh_tokens_session ON oauth_refresh_tokens(session_id);")
+                )
+
             # Idempotent: add source_image_id column to vms if missing
             vms_cols = {
                 row[1].lower()

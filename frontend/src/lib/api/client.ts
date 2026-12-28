@@ -13,6 +13,9 @@ import type {
   LoginRequest,
   LoginResponse,
   LogoutResponse,
+  MCPAuthorizeRequest,
+  MCPAuthorizeResponse,
+  OAuthClientInfoResponse,
   MachineImageListResponse,
   MachineImageResponse,
   PowerActionRequest,
@@ -251,6 +254,23 @@ export class ApiClient {
       return this.request<LogoutResponse>("/api/v1/auth/logout", {
         method: "POST",
       });
+    },
+
+    mcpAuthorize: async (payload: MCPAuthorizeRequest): Promise<MCPAuthorizeResponse> => {
+      return this.request<MCPAuthorizeResponse>("/api/v1/auth/mcp/authorize", {
+        method: "POST",
+        headers: {
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: JSON.stringify(payload),
+      });
+    },
+
+    getMcpClientInfo: async (clientId: string): Promise<OAuthClientInfoResponse> => {
+      return this.request<OAuthClientInfoResponse>(
+        `/api/v1/auth/mcp/client-info?client_id=${encodeURIComponent(clientId)}`,
+        { method: "GET" }
+      );
     },
   };
 

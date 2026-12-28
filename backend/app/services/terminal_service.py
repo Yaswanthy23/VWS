@@ -1,26 +1,63 @@
 import asyncio
+from collections import deque
 import asyncssh
 import json
+import re
 import secrets
 import time
-from typing import Optional
-from fastapi import WebSocket, WebSocketDisconnect
+from typing import Deque, Dict, Optional
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.exceptions import NotFoundError, ValidationError, ConflictError
+from app.core.exceptions import (
+    ConflictError,
+    ConfirmationRequiredError,
+    NotFoundError,
+    ValidationError,
+)
 from app.core.logging import logger
 from app.core.ssh_security import resolve_and_validate_host, get_known_hosts_file_path
 from app.core.terminal_registry import terminal_registry
 from app.drivers.base import BaseHypervisorDriver
 from app.models.domain import (
     AuditStatus,
+    SSHExecRequest,
+    SSHExecResponse,
     SSHTestConnectionResponse,
     TerminalTicketResponse,
 )
 from app.providers.base_ssh import BaseSSHProvider
 from app.repositories.audit_repo import AuditRepository
+from app.repositories.vm_repo import VMRepository
 from app.services.credential_service import CredentialService
+from app.services.vm_service import VMService
+
+_MAX_CONCURRENT_EXEC_PER_VM = 2
+_EXEC_RATE_LIMIT_MAX = 20
+_EXEC_RATE_LIMIT_WINDOW_SECONDS = 60.0
+
+_exec_active_counts: Dict[int, int] = {}
+_exec_rate_windows: Dict[str, Deque[float]] = {}
+
+_DESTRUCTIVE_COMMAND_RE = re.compile(
+    r"(?i)(?:^|[;&|\s])(?:rm\s+-[a-z]*r[a-z]*f|mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shutdown\b|reboot\b|poweroff\b|halt\b|init\s+0\b|chmod\s+-R\s+777\s+/|:\(\)\s*\{)"
+)
+_SECRET_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+_SECRET_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+
+
+def reset_exec_limits() -> None:
+    """Reset in-memory guest execution concurrency and rate-limit state (for tests)."""
+    _exec_active_counts.clear()
+    _exec_rate_windows.clear()
+
+
+def _redact_exec_text(text: str) -> str:
+    if not text:
+        return text
+    cleaned = _SECRET_BEARER_RE.sub("Bearer [REDACTED]", text)
+    return _SECRET_JWT_RE.sub("[REDACTED_JWT]", cleaned)
 
 
 class TerminalService:
@@ -457,3 +494,188 @@ class TerminalService:
             client_ip=client_ip,
             details=f"Ended terminal session {session_id} for user '{ticket.user_id}', duration: {round(duration_sec, 1)}s",
         )
+
+    @staticmethod
+    def _validate_exec_request(req: SSHExecRequest) -> str:
+        clean_cmd = (req.command or "").strip()
+        if not clean_cmd:
+            raise ValidationError("Command cannot be empty or whitespace.")
+        if "\x00" in clean_cmd:
+            raise ValidationError("Command contains forbidden null byte.")
+
+        if req.working_dir is not None:
+            wd = req.working_dir.strip()
+            if not wd or not wd.startswith("/") or any(c in wd for c in ("\x00", "\r", "\n")):
+                raise ValidationError("working_dir must be a valid absolute POSIX path starting with '/'.")
+
+        if req.sudo and not req.confirm:
+            raise ConfirmationRequiredError("Privileged execution (sudo=true) requires explicit confirm=true.")
+
+        if _DESTRUCTIVE_COMMAND_RE.search(clean_cmd) and not req.confirm:
+            raise ConfirmationRequiredError("Destructive guest command requires explicit confirm=true.")
+
+        return clean_cmd
+
+    @staticmethod
+    def _check_exec_rate_limit(vm_id: int, user_id: Optional[str]) -> None:
+        key = f"{user_id or 'anon'}:{vm_id}"
+        now = time.monotonic()
+        window = _exec_rate_windows.setdefault(key, deque())
+        cutoff = now - _EXEC_RATE_LIMIT_WINDOW_SECONDS
+        while window and window[0] < cutoff:
+            window.popleft()
+        if len(window) >= _EXEC_RATE_LIMIT_MAX:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Guest command rate limit exceeded (max {_EXEC_RATE_LIMIT_MAX} commands per {int(_EXEC_RATE_LIMIT_WINDOW_SECONDS)}s).",
+            )
+        window.append(now)
+
+    async def exec_guest_command(
+        self,
+        vm_id: int,
+        req: SSHExecRequest,
+        user_id: Optional[str] = None,
+        client_ip: Optional[str] = None,
+    ) -> SSHExecResponse:
+        clean_cmd = self._validate_exec_request(req)
+        clean_wd = req.working_dir.strip() if req.working_dir is not None else None
+
+        vm = VMRepository.get_by_id(self.db, vm_id)
+        if not vm:
+            raise NotFoundError(f"VM with ID {vm_id} not found.")
+        VMService._assert_vws_managed(vm, "SSH_EXEC")
+
+        self._check_exec_rate_limit(vm_id, user_id)
+
+        active = _exec_active_counts.get(vm_id, 0)
+        if active >= _MAX_CONCURRENT_EXEC_PER_VM:
+            raise ConflictError(
+                f"Maximum concurrent guest executions ({_MAX_CONCURRENT_EXEC_PER_VM}) reached for VM {vm_id}."
+            )
+
+        creds = self.credential_service.get_decrypted_credentials(vm_id)
+        target_host = await self._resolve_target_host(
+            vmx_path=creds["vmx_path"],
+            requested_host=req.host,
+            host_override=creds.get("host_override"),
+        )
+
+        cmd_preview = _redact_exec_text(clean_cmd[:120])
+        user_tag = f"by user '{user_id}' " if user_id else ""
+        audit_entry = AuditRepository.create_entry(
+            db=self.db,
+            action="SSH_EXEC",
+            vm_id=vm_id,
+            vm_name=vm.name,
+            vmx_path=vm.vmx_path,
+            mode="sudo" if req.sudo else "user",
+            client_ip=client_ip,
+            details=f"Target: {target_host}:{creds['port']}, user: {creds['username']}, {user_tag}cmd: {cmd_preview}",
+        )
+
+        _exec_active_counts[vm_id] = active + 1
+        start_time = time.perf_counter()
+        try:
+            result = await self.ssh_provider.exec_command(
+                host=target_host,
+                port=creds["port"],
+                username=creds["username"],
+                auth_type=creds["auth_type"],
+                secret=creds["secret"],
+                passphrase=creds["passphrase"],
+                command=clean_cmd,
+                working_dir=clean_wd,
+                sudo=req.sudo,
+                connect_timeout=settings.SSH_CONNECT_TIMEOUT_SECONDS,
+                command_timeout=req.timeout_seconds,
+                max_output_bytes=req.max_output_bytes,
+            )
+            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            safe_stdout = _redact_exec_text(result.stdout)
+            safe_stderr = _redact_exec_text(result.stderr)
+
+            if result.timed_out:
+                AuditRepository.update_entry(
+                    db=self.db,
+                    entry_id=audit_entry.id,
+                    status=AuditStatus.TIMEOUT,
+                    execution_time_ms=duration_ms,
+                    error_message=f"Timed out after {req.timeout_seconds}s",
+                )
+            elif result.exit_code != 0:
+                AuditRepository.update_entry(
+                    db=self.db,
+                    entry_id=audit_entry.id,
+                    status=AuditStatus.FAILED,
+                    execution_time_ms=duration_ms,
+                    error_message=f"Exited with code {result.exit_code}",
+                )
+            else:
+                AuditRepository.update_entry(
+                    db=self.db,
+                    entry_id=audit_entry.id,
+                    status=AuditStatus.SUCCESS,
+                    execution_time_ms=duration_ms,
+                )
+
+            return SSHExecResponse(
+                vm_id=vm_id,
+                host=target_host,
+                port=creds["port"],
+                username=creds["username"],
+                exit_code=result.exit_code,
+                stdout=safe_stdout,
+                stderr=safe_stderr,
+                stdout_truncated=result.stdout_truncated,
+                stderr_truncated=result.stderr_truncated,
+                timed_out=result.timed_out,
+                duration_ms=duration_ms,
+            )
+        except asyncssh.PermissionDenied:
+            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            AuditRepository.update_entry(
+                db=self.db,
+                entry_id=audit_entry.id,
+                status=AuditStatus.FAILED,
+                execution_time_ms=duration_ms,
+                error_message="SSH authentication failed",
+            )
+            raise ValidationError("SSH authentication failed: invalid username, password, or private key.")
+        except asyncssh.HostKeyNotVerifiable:
+            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            AuditRepository.update_entry(
+                db=self.db,
+                entry_id=audit_entry.id,
+                status=AuditStatus.FAILED,
+                execution_time_ms=duration_ms,
+                error_message="SSH host key verification failed",
+            )
+            raise ValidationError("SSH host key verification failed: untrusted or changed host key.")
+        except (asyncio.TimeoutError, OSError, ConnectionRefusedError, asyncssh.Error) as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            err_msg = _redact_exec_text(str(exc)) or type(exc).__name__
+            AuditRepository.update_entry(
+                db=self.db,
+                entry_id=audit_entry.id,
+                status=AuditStatus.FAILED,
+                execution_time_ms=duration_ms,
+                error_message=err_msg[:300],
+            )
+            raise ValidationError(f"SSH execution failed: {err_msg}")
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+            AuditRepository.update_entry(
+                db=self.db,
+                entry_id=audit_entry.id,
+                status=AuditStatus.FAILED,
+                execution_time_ms=duration_ms,
+                error_message=type(exc).__name__,
+            )
+            raise
+        finally:
+            cur = _exec_active_counts.get(vm_id, 1) - 1
+            if cur <= 0:
+                _exec_active_counts.pop(vm_id, None)
+            else:
+                _exec_active_counts[vm_id] = cur
