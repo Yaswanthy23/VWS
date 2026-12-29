@@ -36,6 +36,15 @@ def _is_unauthorized_error(exc: BaseException) -> bool:
     return "401" in msg and ("Unauthorized" in msg or "unauthorized" in msg or "Bearer" in msg)
 
 
+def _format_exception_detail(exc: BaseException) -> str:
+    if isinstance(exc, BaseExceptionGroup):
+        parts = [_format_exception_detail(sub) for sub in exc.exceptions]
+        return "; ".join(p for p in parts if p)
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code}: {redact_secrets(exc.response.text[:300])}"
+    return redact_secrets(str(exc)) or type(exc).__name__
+
+
 class RemoteMCPClient:
     """Forwards MCP discovery and execution over HTTPS Streamable HTTP with dynamic Bearer auth."""
 
@@ -82,7 +91,7 @@ class RemoteMCPClient:
                     "Call vws_login_browser to re-authenticate."
                 ) from exc
             raise BridgeAuthError(
-                f"Remote VWS MCP request failed: {redact_secrets(str(exc)) or type(exc).__name__}"
+                f"Remote VWS MCP request failed: {_format_exception_detail(exc)}"
             ) from exc
 
     async def list_tools(self) -> List[Tool]:

@@ -1,6 +1,7 @@
 """Configuration settings for the VWS MCP server."""
 
-from typing import Literal
+import json
+from typing import List, Literal, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -20,6 +21,17 @@ class MCPSettings(BaseSettings):
     VWS_MCP_TOKEN: str = ""
     VWS_OAUTH_RESOURCE_METADATA_URL: str = ""
     VWS_MCP_VERIFY_SESSION: bool = False
+    VWS_MCP_ALLOWED_HOSTS: List[str] = ["127.0.0.1:*", "localhost:*", "[::1]:*", "testserver"]
+
+    @field_validator("VWS_MCP_ALLOWED_HOSTS", mode="before")
+    @classmethod
+    def parse_allowed_hosts(cls, v: Union[str, List[str]]) -> List[str]:
+        if isinstance(v, str):
+            trimmed = v.strip()
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                return [str(x).strip() for x in json.loads(trimmed) if str(x).strip()]
+            return [x.strip() for x in trimmed.split(",") if x.strip()]
+        return [str(x).strip() for x in v if str(x).strip()]
 
     model_config = SettingsConfigDict(
         env_file=".env",

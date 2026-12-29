@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import logging
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
+from urllib.parse import urlsplit
 
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp
 
 from vws_mcp.auth import BearerAuthMiddleware, current_transport_mode
@@ -31,6 +33,14 @@ def create_mcp_server(
 ) -> FastMCP:
     """Build and configure the read-only VWS FastMCP server."""
     factory = client_factory or (lambda: VWSBackendClient())
+    allowed_hosts: List[str] = list(settings.VWS_MCP_ALLOWED_HOSTS)
+    if settings.VWS_OAUTH_RESOURCE_METADATA_URL:
+        parsed_meta = urlsplit(settings.VWS_OAUTH_RESOURCE_METADATA_URL.strip())
+        if parsed_meta.hostname:
+            for candidate in (parsed_meta.hostname, f"{parsed_meta.hostname}:*"):
+                if candidate not in allowed_hosts:
+                    allowed_hosts.append(candidate)
+
     mcp = FastMCP(
         name="vws-mcp",
         instructions=(
@@ -44,6 +54,10 @@ def create_mcp_server(
         stateless_http=True,
         json_response=True,
         log_level=settings.VWS_MCP_LOG_LEVEL,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+        ),
     )
 
     register_inventory_tools(mcp, factory)
