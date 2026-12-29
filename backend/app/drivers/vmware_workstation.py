@@ -1,9 +1,10 @@
 import asyncio
 import ipaddress
+import os
 import re
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from app.drivers.base import BaseHypervisorDriver
 from app.drivers.detector import locate_vmrun, locate_vdiskmanager
@@ -157,20 +158,20 @@ class VMwareWorkstationDriver(BaseHypervisorDriver):
                 running_vms.append(line)
         return running_vms
 
-    async def get_vm_status(self, vmx_path: str) -> VMStatus:
-        """
-        Determines the reliable runtime status of a given VM.
-        1. Checks if the VM appears in vmrun's active running list.
-        2. If not running, parses the configuration to determine if it is actively suspended
-           (via checkpoint.vmState referencing an existing state save) or powered off.
-        """
-        canonical_target = str(Path(vmx_path).resolve())
-        running_vms = await self.list_running_vms()
-
-        if canonical_target in running_vms:
-            return VMStatus.RUNNING
-
+    @staticmethod
+    def _normalize_vmx_path(vmx_path: str) -> str:
+        """Normalize a VMX path consistently across Windows separators and casing."""
+        raw = (vmx_path or "").strip()
         try:
+            resolved = str(Path(raw).resolve())
+        except Exception:
+            resolved = raw
+        return os.path.normcase(os.path.normpath(resolved))
+
+    def _resolve_non_running_status(self, vmx_path: str) -> VMStatus:
+        """Determine SUSPENDED vs STOPPED vs UNKNOWN for a VM not in vmrun list."""
+        try:
+            canonical_target = str(Path(vmx_path).resolve())
             specs = parse_vmx_file(Path(canonical_target))
             if specs.checkpoint_state:
                 return VMStatus.SUSPENDED
@@ -178,6 +179,41 @@ class VMwareWorkstationDriver(BaseHypervisorDriver):
         except Exception as e:
             logger.warning("Error reading .vmx state for %s: %s", vmx_path, e)
             return VMStatus.UNKNOWN
+
+    async def get_vm_status(self, vmx_path: str) -> VMStatus:
+        """
+        Determines the reliable runtime status of a given VM.
+        1. Checks if the VM appears in vmrun's active running list.
+        2. If not running, parses the configuration to determine if it is actively suspended
+           (via checkpoint.vmState referencing an existing state save) or powered off.
+        """
+        normalized_target = self._normalize_vmx_path(vmx_path)
+        running_vms = await self.list_running_vms()
+        normalized_running = {self._normalize_vmx_path(p) for p in running_vms}
+
+        if normalized_target in normalized_running:
+            return VMStatus.RUNNING
+
+        return self._resolve_non_running_status(vmx_path)
+
+    async def get_vm_statuses(self, vmx_paths: List[str]) -> Dict[str, VMStatus]:
+        """
+        Batch-resolve runtime statuses for multiple VMs using a single 'vmrun -T ws list' call.
+        Raises hypervisor errors if 'list_running_vms()' fails so callers never falsely mark VMs stopped.
+        """
+        if not vmx_paths:
+            return {}
+
+        running_vms = await self.list_running_vms()
+        normalized_running = {self._normalize_vmx_path(p) for p in running_vms}
+
+        statuses: Dict[str, VMStatus] = {}
+        for vmx_path in vmx_paths:
+            if self._normalize_vmx_path(vmx_path) in normalized_running:
+                statuses[vmx_path] = VMStatus.RUNNING
+            else:
+                statuses[vmx_path] = self._resolve_non_running_status(vmx_path)
+        return statuses
 
     async def start(self, vmx_path: str, gui: bool = False) -> None:
         """

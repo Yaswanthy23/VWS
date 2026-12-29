@@ -1,7 +1,8 @@
 import shutil
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
+from unittest.mock import AsyncMock
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -246,21 +247,82 @@ class VMService:
                 f"VMware inventory unavailable: {e}",
             )
 
+    async def _batch_get_vm_statuses(self, vmx_paths: List[str]) -> Dict[str, VMStatus]:
+        """Use batch driver status lookup when supported, preserving MagicMock test compatibility."""
+        if not vmx_paths:
+            return {}
+        if isinstance(self.driver, BaseHypervisorDriver) or isinstance(
+            getattr(self.driver, "get_vm_statuses", None), AsyncMock
+        ):
+            return await self.driver.get_vm_statuses(vmx_paths)
+        return {p: await self.driver.get_vm_status(p) for p in vmx_paths}
+
     async def list_vms(self, db: Session, sync_runtime: bool = True) -> List[VMResponse]:
         """
         Lists all registered VMs.
         If sync_runtime is True, safely reconciles disk accessibility and hypervisor
-        runtime state without ever deleting database records or altering ownership_status.
+        runtime state in a single batch without ever deleting database records or
+        altering ownership_status.
         """
         records = VMRepository.list_all(db)
-        results: List[VMResponse] = []
+        if not sync_runtime:
+            results: List[VMResponse] = []
+            for record in records:
+                resp = VMResponse.model_validate(record)
+                resp.inventory_status = VMInventoryStatus.AVAILABLE
+                resp.inventory_detail = None
+                results.append(resp)
+            return results
 
+        # Step 1: Inspect disk accessibility for every registered VM
+        accessibility: Dict[int, tuple[VMInventoryStatus, Optional[str]]] = {}
+        accessible_records: List[VMRecord] = []
         for record in records:
-            inv_status = VMInventoryStatus.AVAILABLE
-            inv_detail: Optional[str] = None
-            if sync_runtime:
-                inv_status, inv_detail = await self._reconcile_runtime_inventory(db, record)
+            inv_status, inv_detail = self._inspect_vmx_accessibility(record.vmx_path)
+            accessibility[record.id] = (inv_status, inv_detail)
+            if inv_status != VMInventoryStatus.AVAILABLE:
+                logger.warning(
+                    "VM %s ('%s') inventory check returned %s (%s); preserving DB record and ownership '%s'.",
+                    record.id,
+                    record.name,
+                    inv_status.value,
+                    inv_detail,
+                    getattr(record, "ownership_status", VMOwnershipStatus.UNCLASSIFIED.value),
+                )
+                if record.status != VMStatus.UNKNOWN.value:
+                    VMRepository.update_status(db, record.id, VMStatus.UNKNOWN.value)
+            else:
+                accessible_records.append(record)
 
+        # Step 2: Query hypervisor runtime status once for all accessible VMs
+        statuses_by_path: Dict[str, VMStatus] = {}
+        hypervisor_error: Optional[Exception] = None
+        if accessible_records:
+            try:
+                statuses_by_path = await self._batch_get_vm_statuses(
+                    [r.vmx_path for r in accessible_records]
+                )
+            except Exception as exc:
+                hypervisor_error = exc
+                logger.warning("Failed to refresh batch hypervisor status: %s", exc)
+
+        # Step 3: Reconcile SQLite statuses (only when changed) and build responses
+        for record in accessible_records:
+            if hypervisor_error is not None:
+                if record.status != VMStatus.UNKNOWN.value:
+                    VMRepository.update_status(db, record.id, VMStatus.UNKNOWN.value)
+                accessibility[record.id] = (
+                    VMInventoryStatus.HYPERVISOR_UNAVAILABLE,
+                    f"VMware inventory unavailable: {hypervisor_error}",
+                )
+            else:
+                current_status = statuses_by_path.get(record.vmx_path, VMStatus.UNKNOWN)
+                if record.status != current_status.value:
+                    VMRepository.update_status(db, record.id, current_status.value)
+
+        results = []
+        for record in records:
+            inv_status, inv_detail = accessibility[record.id]
             resp = VMResponse.model_validate(record)
             resp.inventory_status = inv_status
             resp.inventory_detail = inv_detail

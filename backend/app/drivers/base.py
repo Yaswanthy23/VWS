@@ -17,6 +17,16 @@ class BaseHypervisorDriver(ABC):
         """Determines the reliable runtime status of a given VM."""
         pass
 
+    async def get_vm_statuses(self, vmx_paths: List[str]) -> Dict[str, VMStatus]:
+        """
+        Batch-resolve runtime statuses for multiple VMs.
+        Subclasses should override this to avoid N subprocess calls.
+        """
+        results: Dict[str, VMStatus] = {}
+        for vmx_path in vmx_paths:
+            results[vmx_path] = await self.get_vm_status(vmx_path)
+        return results
+
     @abstractmethod
     async def start(self, vmx_path: str, gui: bool = False) -> None:
         """Powers on a virtual machine."""
